@@ -13,4 +13,6 @@ Before checkpoint restoration:
 
 A checkpoint covers one document's source. It does not recover deleted projects/libraries, other documents, project relationships or external effects, and it is not a permanent backup. For explicitly requested work outside that coverage, establish an appropriate recovery method. A placement/routing request does not authorize destructive project cleanup.
 
+`restore_checkpoint_for_current_page` reads the document back after writing the checkpoint and compares it record by record, ignoring record order, `ticket` values and the regenerated `DOCHEAD` fields. On a mismatch it writes once more. `restored: false` with `verification.reason: "source-mismatch"` means the document still differs; `verification.difference` counts the `missing`, `unexpected` and `changed` records by type. Do not treat that document as the checkpoint: inspect the reported record types, then repair or restore again once the cause is understood.
+
 After repair or restoration, verify current readback and the affected [schematic](schematic/verification.md), [placement](pcb-layout/verification.md) or [routing](pcb-routing/verification.md) checks. Tool success alone does not establish that the recovered design is correct.

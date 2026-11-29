@@ -2009,12 +2009,12 @@ async function handleMessage(message: McpMessage, connectionEpoch: number, signa
         }
 
         if (message.event === 'checkpoint-restore') {
-            const restored = await checkpointer.restore(
+            const report = await checkpointer.restoreWithReport(
                 typeof body.checkpointId === 'string' ? body.checkpointId : undefined,
                 true,
                 signal,
             );
-            reply(true, { restored });
+            reply(true, report);
             return;
         }
 
