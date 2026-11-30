@@ -62,6 +62,9 @@ async function load(rows: Saved[] = [], factory = new IDBFactory(), shadowIndexe
         onCapture: undefined as (() => void | Promise<void>) | undefined,
         onDocumentInfo: undefined as (() => void) | undefined,
         onRestore: undefined as (() => void) | undefined,
+        /** What the editor holds after an accepted write; defaults to the written text. */
+        applyWrite: undefined as ((content: string, attempt: number) => string) | undefined,
+        readbackUnavailable: false,
         writes: [] as string[], toasts: [] as string[],
     };
     const module = { exports: {} as any };
@@ -77,12 +80,15 @@ async function load(rows: Saved[] = [], factory = new IDBFactory(), shadowIndexe
                 return { uuid: state.pageId, documentType: 3 };
             } },
             sys_FileManager: {
-                getDocumentSource: async () => { await state.onCapture?.(); return state.content; },
+                getDocumentSource: async () => {
+                    await state.onCapture?.();
+                    return state.readbackUnavailable ? undefined : state.content;
+                },
                 setDocumentSource: async (content: string) => {
                     state.onRestore?.();
                     state.writes.push(content);
                     if (state.restoreError) throw new Error('restore failed');
-                    if (state.restoreResult) state.content = content;
+                    if (state.restoreResult) state.content = state.applyWrite?.(content, state.writes.length) ?? content;
                     return state.restoreResult;
                 },
             },
@@ -435,4 +441,66 @@ test('concurrent restores cannot retain multiple sources behind confirmation dia
     function checkpoint(id: string): Saved {
         return { _id: id, timestamp: 1, content: `source ${id}`, pageId: 'page-1' };
     }
+});
+
+/** Results are created inside the vm context; compare their JSON shape. */
+const plain = (value: unknown) => JSON.parse(JSON.stringify(value));
+
+const pcbSource = (client: string, tracks: Array<[string, number, number]>) => [
+    `{"type":"DOCHEAD"}||{"docType":"PCB","uuid":"pcb-1","client":"${client}","updateTime":1}`,
+    ...tracks.map(([id, ticket, endX]) =>
+        `{"type":"LINE","id":"${id}","ticket":${ticket}}||{"netName":"NET_A","layerId":1,"startX":0,"startY":0,"endX":${endX},"endY":0,"width":10}`),
+].map((record, index, all) => index < all.length - 1 ? `${record}|` : record).join('\n');
+
+test('an accepted write is reported as restored only after the readback matches the checkpoint', async () => {
+    const saved = pcbSource('saved', [['t1', 1, 100], ['t2', 2, 200]]);
+    const f = await load([{ _id: 'cp', timestamp: 1, content: saved, pageId: 'page-1' }]);
+    // The editor renumbers tickets, reorders records and regenerates the header.
+    f.state.applyWrite = () => pcbSource('readback', [['t2', 7, 200], ['t1', 8, 100]]);
+    assert.deepEqual(plain(await f.checkpointer.restoreWithReport('cp', true)), { restored: true, attempts: 1 });
+    assert.equal(f.state.writes.length, 1);
+});
+
+test('a write accepted but not applied is retried once, then reported with the differing records', async () => {
+    const saved = pcbSource('saved', [['t1', 1, 100], ['t2', 2, 200]]);
+    const routed = pcbSource('routed', [['t1', 1, 100], ['t2', 2, 250], ['t9', 3, 900]]);
+    const f = await load([{ _id: 'cp', timestamp: 1, content: saved, pageId: 'page-1' }]);
+    await f.checkpointer.save(true);
+    f.state.content = routed;
+    f.state.applyWrite = () => routed;
+    const report = plain(await f.checkpointer.restoreWithReport('cp', true));
+    assert.deepEqual(report, {
+        restored: false,
+        attempts: 2,
+        verification: {
+            reason: 'source-mismatch',
+            difference: { missing: {}, unexpected: { LINE: 1 }, changed: { LINE: 1 }, total: 2 },
+        },
+    });
+    assert.equal(f.state.writes.length, 2);
+    assert.ok(f.state.toasts.includes('Checkpoint restore not verified: 2 record(s) still differ'));
+    assert.equal(await f.checkpointer.restore('cp', true), false, 'the boolean API must not report success either');
+});
+
+test('a second write that applies the checkpoint completes the restore', async () => {
+    const saved = pcbSource('saved', [['t1', 1, 100]]);
+    const f = await load([{ _id: 'cp', timestamp: 1, content: saved, pageId: 'page-1' }]);
+    f.state.applyWrite = (content, attempt) => attempt === 1 ? pcbSource('stale', [['t1', 1, 150]]) : content;
+    assert.deepEqual(plain(await f.checkpointer.restoreWithReport('cp', true)), { restored: true, attempts: 2 });
+});
+
+test('a restore without readback is not reported as successful', async () => {
+    const f = await load([{ _id: 'cp', timestamp: 1, content: 'saved source', pageId: 'page-1' }]);
+    f.state.readbackUnavailable = true;
+    assert.deepEqual(plain(await f.checkpointer.restoreWithReport('cp', true)), {
+        restored: false, attempts: 2, verification: { reason: 'readback-unavailable' },
+    });
+});
+
+test('a document switch after the write is not verified against the wrong page', async () => {
+    const f = await load([{ _id: 'cp', timestamp: 1, content: 'saved source', pageId: 'page-1' }]);
+    f.state.onRestore = () => { f.state.pageId = 'page-2'; };
+    assert.deepEqual(plain(await f.checkpointer.restoreWithReport('cp', true)), {
+        restored: false, attempts: 1, verification: { reason: 'document-changed' },
+    });
 });

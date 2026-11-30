@@ -42,7 +42,7 @@ export function registerCheckpointTools(server: McpServer, bridge: Bridge) {
         'restore_checkpoint_for_current_page',
         {
             title: 'Restore EasyEDA Checkpoint',
-            description: 'Restore one checkpoint by id in EasyEDA.',
+            description: 'Restore one checkpoint by id in EasyEDA. The document is read back and compared with the checkpoint; restored is true only when they match, otherwise verification.difference counts the differing records by type.',
             annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
             inputSchema: z.object({
                 id: z.string().optional(),

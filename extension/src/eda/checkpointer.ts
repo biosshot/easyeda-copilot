@@ -1,5 +1,20 @@
 import { checkpointStore, type Checkpoint, type CheckpointListOptions } from './checkpoint-store';
+import { compareDocumentSources, type SourceDifference } from './source-compare';
 import "@copilot/shared/types/eda";
+
+export interface RestoreReport {
+    restored: boolean;
+    /** Number of setDocumentSource calls made; absent when nothing was written. */
+    attempts?: number;
+    /** Why an accepted write still did not restore the checkpoint. */
+    verification?: {
+        reason: 'source-mismatch' | 'readback-unavailable' | 'document-changed';
+        difference?: SourceDifference;
+    };
+}
+
+// One retry covers a write the editor accepted but did not fully apply.
+const RESTORE_WRITE_ATTEMPTS = 2;
 
 // Persistent sources stay in IndexedDB. Only a temporary checkpoint retains content.
 let lastCheckpoint: { id: string; temporary?: Checkpoint } | undefined;
@@ -71,17 +86,50 @@ const confirmationMessage = (...args: Parameters<typeof eda.sys_Dialog.showConfi
 }
 
 async function restoreCheckpoint(id?: string, allAgree = false, signal?: AbortSignal) {
+    return (await restoreCheckpointWithReport(id, allAgree, signal)).restored;
+}
+
+async function restoreCheckpointWithReport(id?: string, allAgree = false, signal?: AbortSignal): Promise<RestoreReport> {
     signal?.throwIfAborted();
     if (restoring) {
         eda.sys_Message.showToastMessage('A checkpoint restore is already in progress.', ESYS_ToastMessageType.ERROR);
-        return false;
+        return { restored: false };
     }
     restoring = true;
-    try { return await applyCheckpoint(id, allAgree, signal); }
+    try {
+        const result = await applyCheckpoint(id, allAgree, signal);
+        return typeof result === 'boolean' ? { restored: result } : result;
+    }
     finally { restoring = false; }
 }
 
-async function applyCheckpoint(id?: string, allAgree = false, signal?: AbortSignal) {
+/**
+ * setDocumentSource() returning true only means the editor accepted the text.
+ * Read the document back and compare it with the checkpoint before reporting
+ * a restore, writing once more if the first readback differs.
+ */
+async function writeAndVerify(content: string, pageId: string): Promise<RestoreReport> {
+    let verification: RestoreReport['verification'];
+    for (let attempt = 1; attempt <= RESTORE_WRITE_ATTEMPTS; attempt++) {
+        if (!await eda.sys_FileManager.setDocumentSource(content)) {
+            return { restored: false, attempts: attempt };
+        }
+        if (await getCurrentPageId() !== pageId) {
+            return { restored: false, attempts: attempt, verification: { reason: 'document-changed' } };
+        }
+        const readback = await eda.sys_FileManager.getDocumentSource();
+        if (typeof readback !== 'string' || !readback) {
+            verification = { reason: 'readback-unavailable' };
+            continue;
+        }
+        const comparison = compareDocumentSources(content, readback);
+        if (comparison.equal) return { restored: true, attempts: attempt };
+        verification = { reason: 'source-mismatch', ...(comparison.difference ? { difference: comparison.difference } : {}) };
+    }
+    return { restored: false, attempts: RESTORE_WRITE_ATTEMPTS, ...(verification ? { verification } : {}) };
+}
+
+async function applyCheckpoint(id?: string, allAgree = false, signal?: AbortSignal): Promise<boolean | RestoreReport> {
     signal?.throwIfAborted();
     const previous = lastCheckpoint;
     let checkpoint: Checkpoint | undefined;
@@ -128,10 +176,17 @@ async function applyCheckpoint(id?: string, allAgree = false, signal?: AbortSign
     signal?.throwIfAborted();
 
     try {
-        const success = await eda.sys_FileManager.setDocumentSource(checkpoint.content);
-        if (success && lastCheckpoint === previous && previous?.id === checkpoint._id) lastCheckpoint = undefined;
-        eda.sys_Message.showToastMessage(success ? 'Loaded checkpoint' : 'Fail load checkpoint', success ? ESYS_ToastMessageType.SUCCESS : ESYS_ToastMessageType.ERROR);
-        return success;
+        const report = await writeAndVerify(checkpoint.content, checkpoint.pageId);
+        if (report.restored && lastCheckpoint === previous && previous?.id === checkpoint._id) lastCheckpoint = undefined;
+        if (report.restored) eda.sys_Message.showToastMessage('Loaded checkpoint', ESYS_ToastMessageType.SUCCESS);
+        else if (report.verification?.difference) {
+            eda.sys_Message.showToastMessage(
+                `Checkpoint restore not verified: ${report.verification.difference.total} record(s) still differ`,
+                ESYS_ToastMessageType.ERROR,
+            );
+        }
+        else eda.sys_Message.showToastMessage('Fail load checkpoint', ESYS_ToastMessageType.ERROR);
+        return report;
     } catch (error) {
         eda.sys_Message.showToastMessage('Failed to restore checkpoint: ' + (error as Error).message, ESYS_ToastMessageType.ERROR);
         return false;
@@ -169,6 +224,7 @@ export const checkpointer = {
     pin: (id: string, expiresAt: number) => { pinned.set(id, expiresAt); },
     unpin: (id: string) => { pinned.delete(id); },
     restore: restoreCheckpoint,
+    restoreWithReport: restoreCheckpointWithReport,
     save: saveCheckpoint,
     list: listCheckpoints,
     read: readCheckpoint,
