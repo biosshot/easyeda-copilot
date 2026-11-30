@@ -1841,10 +1841,70 @@ async function handleMessage(message: McpMessage, connectionEpoch: number, signa
 
         if (message.event === 'import-pcb-changes') {
             const schematicUuid = typeof body.schematicUuid === 'string' ? body.schematicUuid : undefined;
-
-            const success = await eda.pcb_Document.importChanges(schematicUuid);
-            if (success) return reply(true, { success, message: `In EasyEDA, when importing changes, the import dialog window opens if there are changes, or it does not open if there are no changes. In either case, the user must manually confirm the action within that dialog window (if it appears) to complete the import process.` });
-            return reply(true, { success });
+            const autoApply = body.autoApply === true;
+            const readComponents = async () => {
+                try {
+                    const components = await eda.pcb_PrimitiveComponent.getAll();
+                    return {
+                        count: components.length,
+                        designators: components.map(component => component.getState_Designator()),
+                    };
+                } catch {
+                    return undefined;
+                }
+            };
+            const before = await readComponents();
+            const startedAt = Date.now();
+            await eda.pcb_Document.importChanges(schematicUuid);
+            let dialogSeen = false;
+            let settled = false;
+            const deadline = startedAt + (autoApply ? 10_000 : 2_000);
+            while (Date.now() < deadline) {
+                let applyButton: HTMLButtonElement | undefined;
+                try {
+                    const visible = (element: Element) => {
+                        const rect = element.getBoundingClientRect();
+                        const style = getComputedStyle(element);
+                        return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
+                    };
+                    const dialog = [...document.querySelectorAll('body *')].find(element => (
+                        visible(element) && /confirm importing changes information/i.test(element.textContent ?? '')
+                    ));
+                    if (dialog) {
+                        dialogSeen = true;
+                        applyButton = [...dialog.querySelectorAll('button')].find(button => (
+                            visible(button) && /^apply changes$/i.test((button.textContent ?? '').trim())
+                        ));
+                    } else if (dialogSeen) {
+                        settled = true;
+                        break;
+                    }
+                    if (autoApply && applyButton) {
+                        applyButton.click();
+                        await delay(250);
+                    }
+                } catch { /* DOM may be unavailable or change during polling. */ }
+                await delay(200);
+            }
+            const after = await readComponents();
+            const applied = Boolean(before && after && (
+                before.count !== after.count
+                || !sameStringSet(before.designators, after.designators)
+            ));
+            const alreadyInSync = Boolean(before && after && !applied && !dialogSeen);
+            const waitedMs = Date.now() - startedAt;
+            const messageText = applied
+                ? 'PCB components changed after import; applied is based on before/after component state.'
+                : autoApply
+                    ? 'No component change was observed. The import dialog may not have appeared or may not have settled.'
+                    : 'EasyEDA may show a native import dialog. Confirm it manually if it remains open; applied is based on component state, not the importChanges return value.';
+            return reply(true, {
+                applied, dialogSeen, alreadyInSync,
+                componentCountBefore: before?.count ?? null,
+                componentCountAfter: after?.count ?? null,
+                waitedMs,
+                message: messageText,
+            });
         }
 
         if (message.event === 'assemble-circuit') {

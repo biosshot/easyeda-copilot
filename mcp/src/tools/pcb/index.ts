@@ -29,15 +29,17 @@ export function registerPcbTools(server: McpServer, bridge: Bridge) {
         'import_pcb_changes',
         {
             title: 'Import PCB Changes',
-            description: `Import schematic changes into the currently opened PCB document. If schematic_uuid is omitted, EasyEDA uses the schematic linked to the same board. Open the target PCB document first. For PCB docs, read the local docs folder: ${SKILL_DOC_PATH}`,
+            description: `Import schematic changes into the currently opened PCB document. The returned applied field is the source of truth, not a boolean success. If schematic_uuid is omitted, EasyEDA uses the schematic linked to the same board. Open the target PCB document first. For PCB docs, read the local docs folder: ${SKILL_DOC_PATH}`,
             annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
             inputSchema: z.object({
                 schematic_uuid: z.string().min(1).optional().describe('Optional schematic UUID to import changes from.'),
+                auto_apply: z.boolean().optional().describe('Apply pending schematic changes without a human click by confirming EasyEDA import dialog. Use only when user authorised sync; import can be irreversible.'),
             }),
         },
-        toolHandler(bridge, async ({ schematic_uuid }) => {
+        toolHandler(bridge, async ({ schematic_uuid, auto_apply }) => {
             const result = await bridge.requestEasyEda('import-pcb-changes', {
                 schematicUuid: schematic_uuid,
+                autoApply: auto_apply,
             });
             return textResult(result);
         }),
