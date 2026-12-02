@@ -10,6 +10,10 @@
 
 - Report actual PCB component state before and after import instead of treating EasyEDA's early return value as proof of application. Add opt-in `auto_apply` dialog confirmation; default remains manual.
 
+### PCB fixes
+
+- Pass pad drills to the router. EasyEDA's autoroute JSON has no drill or plating data and exports a free NPTH pad as its copper dot only, so `run_pcb_router_dsl` could route a track through a tooling hole. The routing export now also reads drilled pads (not the full V2 capture) and sets `RoutingPad.hole` with EasyEDA's plating flag: KRT receives PTH pads as through-hole pads and NPTH pads as non-plated drills. Free pads and footprint pads are both read. A drill that matches no pad, a failed hole read (with its error) or an extension that returns no holes is reported as a warning. The EasyEDA WASM pass ignores holes until a router release adds them.
+
 ### Checkpoints
 
 - Verify checkpoint restores. After `setDocumentSource` accepts the checkpoint, the extension reads the document back and compares it record by record, ignoring record order, tickets and regenerated `DOCHEAD` fields. A mismatch is written once more; if it persists, `restore_checkpoint_for_current_page` returns `restored: false` with `attempts` and `verification.difference` (missing, unexpected and changed records by type) instead of `restored: true`.

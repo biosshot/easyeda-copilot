@@ -14,6 +14,7 @@ import type { PreviewPcbInput } from '@copilot/shared/types/pcb/preview';
 import {
     getPcb,
     getPcbExistingPlacement,
+    getPcbPadHoles,
     getPcbRaw,
     inspectComponent,
     inspectNet,
@@ -1522,7 +1523,19 @@ async function handleMessage(message: McpMessage, connectionEpoch: number, signa
             // length groups from this file on otherwise valid boards.
             const drc = await exportPcbDrcRules();
             const pcb = body.version === 2 ? await getPcbRaw(true) : undefined;
-            if (pcb) await assertMcpDocumentContext(message.event, body);
+            // The autoroute JSON has no drills: routing asks for drilled pads only.
+            // A failed hole read must not block routing: report it so the MCP
+            // side can warn that the router ran without drills.
+            let padHoles: Awaited<ReturnType<typeof getPcbPadHoles>> | undefined;
+            let padHolesError: string | undefined;
+            if (body.padHoles === true) {
+                try {
+                    padHoles = await getPcbPadHoles();
+                } catch (error) {
+                    padHolesError = error instanceof Error ? error.message : String(error);
+                }
+            }
+            if (pcb || padHoles) await assertMcpDocumentContext(message.event, body);
             reply(true, {
                 name: file.name,
                 size: file.size,
@@ -1530,6 +1543,8 @@ async function handleMessage(message: McpMessage, connectionEpoch: number, signa
                 text,
                 drc,
                 ...(pcb ? { pcb } : {}),
+                ...(padHoles ? { padHoles } : {}),
+                ...(padHolesError ? { padHolesError } : {}),
             });
             return;
         }

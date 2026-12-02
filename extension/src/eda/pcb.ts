@@ -699,6 +699,48 @@ function rawSourcesFromComplex(
     return [convertSourceArray(complex as TPCB_PolygonSourceArray, coordConv)];
 }
 
+function rawPadShape(shape: TPCB_PrimitivePadShape | null | undefined) {
+    return shape?.map((v, i) => {
+        if (typeof v === 'number') return shape[0] === EPCB_PrimitivePadShapeType.REGULAR_POLYGON && i === 2 ? v : milToMm(v);
+        if (Array.isArray(v)) return rawSourcesFromComplex(v, milToMm);
+        return v;
+    });
+}
+
+function readRawPad(p: IPCB_PrimitivePad, routing: boolean, component?: string): RawPcbPad {
+    return {
+        ...(routing ? {
+            plated: p.getState_Metallization(),
+            specialPad: (p.getState_SpecialPad() ?? []).map(([start, end, shape]) => [start, end, rawPadShape(shape)!] as [number, number, unknown[]]),
+        } : {}),
+        id: p.getState_PrimitiveId(),
+        component,
+        x: milToMm(p.getState_X()),
+        y: milToMm(p.getState_Y()),
+        net: safeString(p.getState_Net()) ?? '',
+        padNumber: p.getState_PadNumber(),
+        layer: rawLayerName(p.getState_Layer()),
+        shape: rawPadShape(p.getState_Pad()),
+        rotation: previewRotationRadians(p.getState_Rotation(), VERSION_EDASYEDA),
+        hole: p.getState_Hole() ? {
+            data: p.getState_Hole()!.map(v => typeof v === 'number' ? milToMm(v) : v),
+            offsetX: toMmCopperGrid(p.getState_HoleOffsetX()),
+            offsetY: toMmCopperGrid(p.getState_HoleOffsetY()),
+            rotation: previewRotationRadians(p.getState_HoleRotation(), VERSION_EDASYEDA),
+        } : undefined
+    };
+}
+
+/**
+ * Drilled pads for the routing export, in the V2 pad format. EasyEDA's
+ * autoroute JSON has no drill or plating data. `pcb_PrimitivePad.getAll()`
+ * returns free pads and footprint pads alike. Reads pads only: the full
+ * getPcbRaw(true) capture also reads every component pin, track and pour.
+ */
+export async function getPcbPadHoles(): Promise<RawPcbPad[]> {
+    return (await eda.pcb_PrimitivePad.getAll()).filter(p => p.getState_Hole()).map(p => readRawPad(p, true));
+}
+
 export async function getPcbRaw(routing = false): Promise<RawPcb> {
     if (VERSION_EDASYEDA[0] < 3) throw new Error(`EasyEda version required >= 3, current ${VERSION_EDASYEDA[0]}`);
     // V1 keeps its best-effort preview reads. V2 must never mistake an API error for empty copper.
@@ -737,34 +779,8 @@ export async function getPcbRaw(routing = false): Promise<RawPcb> {
     }
 
     const pads: RawPcbPad[] = []
-    const padShape = (shape: TPCB_PrimitivePadShape | null | undefined) => shape?.map((v, i) => {
-        if (typeof v === 'number') return shape[0] === EPCB_PrimitivePadShapeType.REGULAR_POLYGON && i === 2 ? v : milToMm(v);
-        if (Array.isArray(v)) return rawSourcesFromComplex(v, milToMm);
-        return v;
-    });
     for (const p of await read(eda.pcb_PrimitivePad.getAll())) {
-        const primitiveId = p.getState_PrimitiveId();
-        pads.push({
-            ...(routing ? {
-                plated: p.getState_Metallization(),
-                specialPad: (p.getState_SpecialPad() ?? []).map(([start, end, shape]) => [start, end, padShape(shape)!] as [number, number, unknown[]]),
-            } : {}),
-            id: primitiveId,
-            component: padOwnerByPrimitiveId.get(primitiveId),
-            x: milToMm(p.getState_X()),
-            y: milToMm(p.getState_Y()),
-            net: safeString(p.getState_Net()) ?? '',
-            padNumber: p.getState_PadNumber(),
-            layer: rawLayerName(p.getState_Layer()),
-            shape: padShape(p.getState_Pad()),
-            rotation: previewRotationRadians(p.getState_Rotation(), VERSION_EDASYEDA),
-            hole: p.getState_Hole() ? {
-                data: p.getState_Hole()!.map(v => typeof v === 'number' ? milToMm(v) : v),
-                offsetX: toMmCopperGrid(p.getState_HoleOffsetX()),
-                offsetY: toMmCopperGrid(p.getState_HoleOffsetY()),
-                rotation: previewRotationRadians(p.getState_HoleRotation(), VERSION_EDASYEDA),
-            } : undefined
-        });
+        pads.push(readRawPad(p, routing, padOwnerByPrimitiveId.get(p.getState_PrimitiveId())));
     }
 
     const tracks: RawPcbTrack[] = [];

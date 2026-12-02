@@ -7,12 +7,14 @@ import type {
     RoutingCopper,
     RoutingClearIntent,
     RoutingDiagnostic,
+    RoutingPad,
     RoutingPadShape,
     RoutingResult,
     RoutingRuleValues,
     RoutingRules,
 } from 'eda-copilot-router';
 import { validateRoutingBoard } from 'eda-copilot-router';
+import type { RawPcbPad } from '@copilot/shared/types/pcb/raw';
 
 type JsonRecord = Record<string, unknown>;
 
@@ -20,6 +22,8 @@ export type EasyEdaAutorouteCaptureOptions = Readonly<{
     clearRouting?: RoutingClearIntent;
     copperLayerCount?: number;
     copperLayerIds?: readonly number[];
+    /** Native drilled pads (`export-routing-input` with `padHoles`); autoroute JSON has no drills. */
+    padHoles?: readonly RawPcbPad[];
 }>;
 
 export type EasyEdaAutorouteImport = Readonly<{
@@ -470,6 +474,82 @@ function importedKeepouts(root: JsonRecord, layerNames: readonly string[], diagn
     });
 }
 
+const NATIVE_PAD_MATCH_MM = 0.05;
+
+type NativePadHole = Readonly<{ at: PointMm; pad: RawPcbPad }>;
+
+function normalizeDegrees(degrees: number) {
+    const normalized = ((degrees + 180) % 360 + 360) % 360 - 180;
+    return Math.abs(normalized) < 1e-9 ? 0 : normalized;
+}
+
+/** Native EasyEDA angles are radians, Y up; RoutingBoard uses degrees, Y down. */
+function nativeDegrees(radians: number) {
+    return normalizeDegrees(-radians * 180 / Math.PI);
+}
+
+/**
+ * Warns when the routing export carries no pad holes: the extension's hole
+ * read failed (`padHolesError`), or an older extension ignored `padHoles`.
+ */
+export function easyEdaPadHoleCaptureDiagnostics(padHoles: readonly RawPcbPad[] | undefined, error?: unknown): RoutingDiagnostic[] {
+    if (padHoles) return [];
+    return [{
+        code: 'EASYEDA_PAD_HOLES_UNAVAILABLE', severity: 'warning',
+        message: typeof error === 'string' && error
+            ? `Reading pad holes in EasyEDA failed (${error}); the router ran without drills.`
+            : 'The EasyEDA extension returned no pad holes (update or reload it); the router ran without drills.',
+    }];
+}
+
+function nativePadHoles(pads: readonly RawPcbPad[]): NativePadHole[] {
+    return pads.flatMap(pad => {
+        const [kind, diameter] = pad.hole?.data ?? [];
+        if ((kind !== 'ROUND' && kind !== 'SLOT') || !(Number(diameter) > 0) || pad.plated === undefined) return [];
+        // EasyEDA reports a phantom drill on single-layer POLYGON pads; V2 ignores it too.
+        if (pad.shape?.[0] === 'POLYGON' && (pad.layer === 'TOP' || pad.layer === 'BOTTOM')) return [];
+        return [{ at: { x: pad.x, y: pad.y === 0 ? 0 : -pad.y }, pad }];
+    });
+}
+
+/** Match by position and pad number (and net when both have one), then express the drill in the pad's frame. */
+function takeNativePadHole(
+    holes: readonly NativePadHole[],
+    used: Set<number>,
+    pad: Readonly<{ number: string; net?: string; at: PointMm; rotationDeg: number }>,
+): RoutingPad['hole'] {
+    let match: number | undefined;
+    let best = NATIVE_PAD_MATCH_MM;
+    holes.forEach((item, index) => {
+        if (used.has(index) || item.pad.padNumber !== pad.number) return;
+        if (item.pad.net && pad.net && item.pad.net !== pad.net) return;
+        const distance = Math.hypot(item.at.x - pad.at.x, item.at.y - pad.at.y);
+        if (distance <= best) {
+            match = index;
+            best = distance;
+        }
+    });
+    if (match === undefined) return undefined;
+    used.add(match);
+    const native = holes[match].pad;
+    const [kind, diameter, length] = native.hole!.data;
+    const diameterMm = Number(diameter);
+    // EasyEDA's slot length is overall and never below the diameter; RoutingPad's is centre to centre.
+    const slotLengthMm = Number(length) > diameterMm ? Number((Number(length) - diameterMm).toFixed(6)) : 0;
+    // Offset and slot angle are native pad-local; RoutingPad geometry uses the component frame.
+    const padDegrees = nativeDegrees(native.rotation);
+    const offset = rotate(rotate({ x: native.hole!.offsetX, y: -native.hole!.offsetY }, padDegrees), -pad.rotationDeg);
+    const slotDegrees = normalizeDegrees(padDegrees + nativeDegrees(native.hole!.rotation) - pad.rotationDeg);
+    return {
+        shape: kind === 'SLOT' ? 'slot' : 'round',
+        diameterMm,
+        ...(kind === 'SLOT' ? { slotLengthMm } : {}),
+        ...(offset.x || offset.y ? { offset: { x: offset.x || 0, y: offset.y || 0 } } : {}),
+        ...(kind === 'SLOT' && slotDegrees ? { rotationDeg: slotDegrees } : {}),
+        plated: native.plated!,
+    };
+}
+
 function ruleLayerIds(root: JsonRecord) {
     const rules = record(root.rules) ?? {};
     const families = ['safeClearances', 'trackWidths'] as const;
@@ -516,6 +596,8 @@ export function importEasyEdaAutorouteJson(
     const components: RoutingBoard['components'][number][] = [];
     const pads: RoutingBoard['pads'][number][] = [];
     const netNames = new Set<string>();
+    const nativeHoles = nativePadHoles(options.padHoles ?? []);
+    const usedNativeHoles = new Set<number>();
     for (const [componentKey, componentValue] of Object.entries(componentRecords)) {
         const component = record(componentValue);
         if (!component) continue;
@@ -563,6 +645,7 @@ export function importEasyEdaAutorouteJson(
                 continue;
             }
             const number = String(pad.number ?? pinNames[padKey] ?? padKey);
+            const hole = takeNativePadHole(nativeHoles, usedNativeHoles, { number, net, at: atPad, rotationDeg });
             pads.push({
                 id: `${designator}:${padKey}`,
                 component: designator,
@@ -575,9 +658,16 @@ export function importEasyEdaAutorouteJson(
                 rotationDeg,
                 layers: padLayers,
                 shape,
+                ...(hole ? { hole } : {}),
             });
         }
     }
+    const unmatchedHoles = nativeHoles.filter((_, index) => !usedNativeHoles.has(index));
+    if (unmatchedHoles.length) diagnostics.push({
+        code: 'EASYEDA_PAD_HOLE_UNMATCHED', severity: 'warning',
+        message: `${unmatchedHoles.length} native pad hole(s) matched no autoroute pad and were not passed to the router: ${
+            unmatchedHoles.slice(0, 5).map(item => `${item.pad.padNumber} at (${item.pad.x}, ${item.pad.y})`).join(', ')}.`,
+    });
     const netEntries = records(root.nets);
     for (const entry of netEntries) {
         const name = text(entry.net);
