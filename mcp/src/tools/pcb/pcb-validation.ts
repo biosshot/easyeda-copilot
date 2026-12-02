@@ -23,7 +23,7 @@ export function registerPcbValidationTools(server: McpServer, bridge: Bridge) {
             }),
         },
         targetedToolHandler(bridge, async ({ file }: { file: string }) => {
-            const input = await readPcbLayoutInput(bridge, file);
+            const { input } = await readPcbLayoutInput(bridge, file);
             // Groups are editor context, not an LLM argument. A partial read remains advisory.
             let groups: PcbSchematicGroups;
             try {

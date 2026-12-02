@@ -40,6 +40,7 @@ const rawPcb = { board: { polygon: [{ x: 0, y: 0 }, { x: 20, y: 0 }, { x: 20, y:
   tracks: [{ x1: 2, y1: 2, x2: 8, y2: 4, width: 0.25, layer: 'TOP', net: 'TEST' }] };
 const pcbSchematic = { components: schematicInput.circuit.add_components.map((component, index) =>
   index === 0 ? { ...component, footprint_uuid: FOOTPRINT_UUID } : component) };
+let existingPlacement;
 let heldSnapshot;
 let releaseSnapshot;
 async function editorRequest(event, body) {
@@ -48,7 +49,7 @@ async function editorRequest(event, body) {
   if (event === 'get-schematic') return currentSchematic;
   if (event === 'get-other-page-signals') return [];
   if (event === 'get-multi-page-schematic') { await heldSnapshot; return pcbSchematic; }
-  if (event === 'get-pcb-existing-placement') return undefined;
+  if (event === 'get-pcb-existing-placement') return existingPlacement;
   if (event === 'get-pcb') return { components: [], wires: [pcbSummary] };
   if (event === 'get-pcb-raw') return rawPcb;
   if (event === 'inspect-net') return { ...pcbSummary, net: body.net, found: true,
@@ -227,6 +228,49 @@ try {
   const board = requests.find(r => r.event === 'assemble-board').body.boardAssemble;
   assert.deepEqual(board.components.map(component => component.designator).sort(), ['R1', 'R2']);
   assert.deepEqual(board.pads.find(pad => pad.name === 'debug.GND').hole, { diameter: 0.3, x: 0.05, y: -0.02 });
+
+  // A 35 x 20 mm outline drawn at (0, 0)-(35, 20) in EasyEDA is captured around its center (17.5, 10).
+  const assertShifted = (actual, base, path) => {
+    if (Array.isArray(base)) {
+      assert.equal(actual.length, base.length, path);
+      base.forEach((item, index) => assertShifted(actual[index], item, `${path}[${index}]`));
+    } else if (base && typeof base === 'object') {
+      assert.deepEqual(Object.keys(actual).sort(), Object.keys(base).sort(), path);
+      for (const key of Object.keys(base)) {
+        if (key === 'hole') assert.deepEqual(actual.hole, base.hole, `${path}.hole offset is relative`);
+        else if (key === 'x' || key === 'y') assert.equal(actual[key], base[key] + (key === 'x' ? 17.5 : 10), `${path}.${key}`);
+        else assertShifted(actual[key], base[key], `${path}.${key}`);
+      }
+    } else assert.equal(actual, base, path);
+  };
+  const originFile = join(directory, 'origin.js');
+  for (const outline of ['preserve({ board: true });', 'board.rect(35, 20);']) {
+    await writeFile(originFile, [
+      outline, 'block("divider", ["R1", "R2"], "generic"); fixed("R1", { x: -8, y: 3, rotate: 90 });',
+      'solderJumper("SJ1", { nets: ["A", "B"] });',
+      'boardHole("mount", { at: anchor("board.top_left"), offset: { x: 3, y: 3 }, drill: 1.2 });',
+      'boardPad("debug", { at: anchor("board.bottom"), offset: { x: 0, y: -2 }, layer: "multi", pitch: 1.27,',
+      '  pads: [[{ name: "GND", net: "GND", shape: "round", diameter: 1, hole: { diameter: 0.3, offset: { x: 0.05, y: -0.02 } } }]] });',
+    ].join('\n'));
+    const assembled = [];
+    // Without an origin (older extensions) the layout is assembled around (0, 0), as before.
+    for (const origin of [undefined, { x: 17.5, y: 10 }]) {
+      existingPlacement = { ...(origin ? { origin } : {}),
+        board: { polygon: [{ x: -17.5, y: 10 }, { x: 17.5, y: 10 }, { x: 17.5, y: -10 }, { x: -17.5, y: -10 }] },
+        components: [{ designator: 'R1', x: -12.5, y: -5, rotate: 0, layer: 'top' }, { designator: 'R2', x: 13, y: 5.75, rotate: 180, layer: 'top' }] };
+      const layout = await call('make_pcb_layout', { file: originFile, wait_ms: 55_000 });
+      assert.ok(layout.layoutId, JSON.stringify(layout));
+      await call('assemble_pcb_layout_on_current_pcbdoc', { layoutId: layout.layoutId });
+      assembled.push(requests.findLast(r => r.event === 'assemble-board').body.boardAssemble);
+    }
+    existingPlacement = undefined;
+    const [base, moved] = assembled;
+    assert.equal('board' in moved, outline.startsWith('board.'), `${outline} writes an outline only for a new board`);
+    assert.deepEqual(base.components.map(component => component.designator).sort(), ['R1', 'R2']);
+    assert.ok(base.components.some(component => component.designatorText), 'Designator text is assembled');
+    assert.ok(base.pads.length >= 3 && base.vias.length === 1, JSON.stringify(base));
+    assertShifted(moved, base, outline);
+  }
 
   for (const localLayout of ['', 'localLayout: {R1:{x:0,y:0,rotate:0},R2:{x:5,y:0,rotate:0}},']) {
     const blockFile = join(directory, 'block-preview.js');
