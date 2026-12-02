@@ -1360,6 +1360,37 @@ async function readAllSchematicPages<T>(readPage: () => Promise<T>): Promise<T[]
     }
 }
 
+// EasyEDA's own translations (pro-ui 3.2.198 ui.js); untranslated locales fall back to English.
+const IMPORT_DIALOG_TITLES = new Set([
+    'Confirm Importing changes information',
+    '确认导入信息',
+    'Подтверждение импортирования изменений',
+    'Подтвердити зміни в інформації щодо імпорта',
+    'Potvrdit informace o změnách importu',
+    'Importierte Änderungen Bestätigen',
+    'Confirmar información importada de los cambios',
+    "Confirmer l'importation des changements",
+    'インポートされた変更情報の確認',
+    'Potwierdź Importowanie informacji o zmianach',
+    'Confirme Importando informações de mudanças',
+    'Bekräfta inport ändrings information',
+    'Xác nhận thông tin nhập',
+].map(normalizeUiText));
+const APPLY_CHANGES_LABELS = new Set([
+    'Apply Changes',
+    '应用修改',
+    'Применить изменения',
+    'Použít změny',
+    'Applica le modifiche',
+    'Zastosuj zmiany',
+    'Aplicar alterações',
+    'Áp dụng thay đổi',
+].map(normalizeUiText));
+
+function normalizeUiText(text: string | null | undefined) {
+    return (text ?? '').replace(/\s+/g, ' ').trim().toLocaleLowerCase();
+}
+
 async function handleMessage(message: McpMessage, connectionEpoch: number, signal?: AbortSignal) {
     if (connectionEpoch !== state.connectionEpoch) return;
     state.heartbeatAwaitingPong = false;
@@ -1841,10 +1872,98 @@ async function handleMessage(message: McpMessage, connectionEpoch: number, signa
 
         if (message.event === 'import-pcb-changes') {
             const schematicUuid = typeof body.schematicUuid === 'string' ? body.schematicUuid : undefined;
-
-            const success = await eda.pcb_Document.importChanges(schematicUuid);
-            if (success) return reply(true, { success, message: `In EasyEDA, when importing changes, the import dialog window opens if there are changes, or it does not open if there are no changes. In either case, the user must manually confirm the action within that dialog window (if it appears) to complete the import process.` });
-            return reply(true, { success });
+            const autoApply = body.autoApply === true;
+            const readComponents = async () => {
+                try {
+                    const components = await eda.pcb_PrimitiveComponent.getAll();
+                    return {
+                        count: components.length,
+                        designators: components.map(component => component.getState_Designator() ?? ''),
+                    };
+                } catch {
+                    return undefined;
+                }
+            };
+            const before = await readComponents();
+            const startedAt = Date.now();
+            await eda.pcb_Document.importChanges(schematicUuid);
+            let dialogSeen = false;
+            let applyClicked = false;
+            let dialogClosed = false;
+            let domError: string | undefined;
+            // The bundle runs inside JLCEDA's with(sandbox); bare `document` may be shadowed there.
+            const host = globalThis as unknown as Window;
+            const deadline = startedAt + (autoApply ? 10_000 : 2_000);
+            while (Date.now() < deadline) {
+                try {
+                    const doc = host.document;
+                    const visible = (element: Element) => {
+                        const rect = element.getBoundingClientRect();
+                        const style = host.getComputedStyle(element);
+                        return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
+                    };
+                    // Prefer EasyEDA's stable ids; fall back to localized titles if they change.
+                    const dialogById = doc.getElementById('dlgShowImportChanges');
+                    const title = dialogById && visible(dialogById)
+                        ? dialogById
+                        : Array.from(doc.querySelectorAll('body *')).find(element => (
+                            element.childElementCount === 0
+                            && IMPORT_DIALOG_TITLES.has(normalizeUiText(element.textContent))
+                            && visible(element)
+                        ));
+                    if (title) {
+                        dialogSeen = true;
+                        let applyButton: HTMLButtonElement | undefined;
+                        for (let node: Element | null = title; node && !applyButton; node = node.parentElement) {
+                            const buttons = Array.from(node.querySelectorAll('button')).filter(visible);
+                            applyButton = buttons.find(button => button.dataset.test === 'Apply Changes')
+                                ?? buttons.find(button => APPLY_CHANGES_LABELS.has(normalizeUiText(button.textContent)));
+                        }
+                        if (autoApply && applyButton && !applyClicked) {
+                            applyButton.click();
+                            applyClicked = true;
+                        }
+                    } else if (dialogSeen) {
+                        dialogClosed = true;
+                        break;
+                    }
+                    domError = undefined;
+                } catch (error) {
+                    domError = error instanceof Error ? error.message : String(error);
+                }
+                await delay(200);
+            }
+            const after = await readComponents();
+            const applied = Boolean(before && after && (
+                before.count !== after.count
+                || !sameStringSet(before.designators, after.designators)
+            ));
+            const alreadyInSync = Boolean(before && after && !applied && !dialogSeen && !domError);
+            const waitedMs = Date.now() - startedAt;
+            const status = domError
+                ? `Could not inspect the EasyEDA UI (${domError}). Ask the user to check the import dialog and confirm it manually.`
+                : alreadyInSync
+                    ? 'No import dialog appeared; schematic and PCB appear to be in sync.'
+                    : !dialogSeen
+                        ? 'The import dialog was not observed. Ask the user whether EasyEDA shows an import dialog.'
+                        : applyClicked && dialogClosed
+                            ? 'The import dialog was confirmed automatically (Apply Changes).'
+                            : applyClicked
+                                ? 'Apply Changes was clicked, but the dialog did not close in time. Ask the user to check it.'
+                                : dialogClosed
+                                    ? 'The import dialog was closed by the user (applied or cancelled). Check the PCB.'
+                                    : autoApply
+                                        ? 'The import dialog is open, but Apply Changes was not found. Stop and ask the user to confirm it.'
+                                        : 'The import dialog is open in EasyEDA. Stop and ask the user to confirm it; continue only after they confirm.';
+            const messageText = `${status} applied only reflects component count/designator changes; value, footprint and net changes are not detected.`;
+            return reply(true, {
+                applied, dialogSeen, dialogClosed, applyClicked, alreadyInSync,
+                ...(domError ? { domError } : {}),
+                componentCountBefore: before?.count ?? null,
+                componentCountAfter: after?.count ?? null,
+                waitedMs,
+                message: messageText,
+            });
         }
 
         if (message.event === 'assemble-circuit') {

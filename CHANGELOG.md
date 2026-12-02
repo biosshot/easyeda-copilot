@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### PCB changes import
+
+- Report actual PCB component state before and after import instead of treating EasyEDA's early return value as proof of application. Add opt-in `auto_apply` dialog confirmation; default remains manual.
+
 ### Checkpoints
 
 - Verify checkpoint restores. After `setDocumentSource` accepts the checkpoint, the extension reads the document back and compares it record by record, ignoring record order, tickets and regenerated `DOCHEAD` fields. A mismatch is written once more; if it persists, `restore_checkpoint_for_current_page` returns `restored: false` with `attempts` and `verification.difference` (missing, unexpected and changed records by type) instead of `restored: true`.
