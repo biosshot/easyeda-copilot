@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### PCB fixes
+
+- Clear only copper in `clearRouting(...)`. Tracks and zones are limited to copper layers and rule regions are no longer cleared as zones, so `clearRouting({ nets: "all" })` keeps rule regions and the lines, arcs, polylines and fills on silkscreen and other non-copper layers. Selected-net scopes clear the same copper as before.
+
 ### PCB changes import
 
 - Report actual PCB component state before and after import instead of treating EasyEDA's early return value as proof of application. Add opt-in `auto_apply` dialog confirmation; default remains manual.

@@ -25,6 +25,8 @@ export type ClearPcbBoardOptions = {
     ignoreToClearNet?: string[];
     clearOnlyNet?: string[];
     preserveBoardOutline?: boolean;
+    /** Clear lines, arcs, polylines, pours and fills only on copper layers. */
+    copperOnly?: boolean;
     items?: Array<'tracks' | 'vias' | 'zones'>;
     strict?: boolean;
 };
@@ -160,10 +162,18 @@ function normalizeNetFilter(nets: string[] | undefined) {
         .filter(Boolean));
 }
 
-function shouldClearPrimitive(primitive: PcbCleanupPrimitive, options: ClearPcbBoardOptions) {
+// MULTI (multi-layer fills) spans every copper layer.
+function isCopperLayer(layer: unknown) {
+    return layer === EPCB_LayerId.TOP || layer === EPCB_LayerId.BOTTOM || layer === EPCB_LayerId.MULTI
+        || (typeof layer === 'number' && layer >= EPCB_LayerId.INNER_1 && layer <= EPCB_LayerId.INNER_30);
+}
+
+function shouldClearPrimitive(primitive: PcbCleanupPrimitive, item: 'tracks' | 'vias' | 'zones', options: ClearPcbBoardOptions) {
     if (options.preserveBoardOutline && primitive.getState_Layer?.() === EPCB_LayerId.BOARD_OUTLINE) {
         return false;
     }
+    // Vias have no layer and always connect copper.
+    if (options.copperOnly && item !== 'vias' && !isCopperLayer(primitive.getState_Layer?.())) return false;
 
     const net = safeNetName(primitive.getState_Net?.()).toUpperCase();
     const only = normalizeNetFilter(options.clearOnlyNet);
@@ -178,7 +188,6 @@ export async function clearCurrentPcbBoard(options: ClearPcbBoardOptions = {}): 
     const groups: Array<[string, 'tracks' | 'vias' | 'zones', { api: PcbPrimitiveCleanupApi, filter?: (id: string) => boolean }]> = [
         ["pour", "zones", { api: eda.pcb_PrimitivePour }],
         ["fill", "zones", { api: eda.pcb_PrimitiveFill }],
-        ["region", "zones", { api: eda.pcb_PrimitiveRegion }],
         ["via", "vias", { api: eda.pcb_PrimitiveVia }],
         ["line", "tracks", { api: eda.pcb_PrimitiveLine }],
         ["arc", "tracks", { api: eda.pcb_PrimitiveArc }],
@@ -194,6 +203,7 @@ export async function clearCurrentPcbBoard(options: ClearPcbBoardOptions = {}): 
     const deleted: Record<string, number> = {};
     const needsPrimitiveRead = Boolean(
         options.preserveBoardOutline ||
+        options.copperOnly ||
         options.clearOnlyNet?.length ||
         options.ignoreToClearNet?.length,
     );
@@ -224,7 +234,7 @@ export async function clearCurrentPcbBoard(options: ClearPcbBoardOptions = {}): 
             }
 
             ids = primitives
-                .filter(primitive => shouldClearPrimitive(primitive, options))
+                .filter(primitive => shouldClearPrimitive(primitive, item, options))
                 .map(primitive => primitive.getState_PrimitiveId?.())
                 .filter((id): id is string => Boolean(id));
         } else {
@@ -974,6 +984,7 @@ export async function applyRoutingCopper(application: RoutingCopperApplication) 
             if (!nets) continue;
             results.push(await clearCurrentPcbBoard({
                 preserveBoardOutline: true,
+                copperOnly: true,
                 strict: true,
                 items: [item],
                 ...(nets === 'all' ? {} : { clearOnlyNet: [...nets] }),
