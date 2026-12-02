@@ -17,6 +17,7 @@
 ### PCB fixes
 
 - Assemble layouts where they were placed on PCBs whose outline is not centered on (0, 0). Placement coordinates are relative to the outline's bounding-box center, but assembly wrote them as absolute EasyEDA positions, so every moved component, designator, pad and via landed offset by minus that center; with `preserve({ board: true })` they could end up off the kept outline. The extension now returns the center as `origin` with the existing placement, and the MCP keeps it with the layout and adds it to every assembled coordinate (pad hole offsets stay relative). A new outline therefore replaces an existing one in place. Without `origin` (older extensions) assembly stays around (0, 0).
+- Write router rules into EasyEDA's Safe Spacing table cell by cell. Net, class, default and zone presets replaced every number in the table with one clearance, Board Outline and Hole rows included, so a run that only added a `diffPair` lowered the pair's board-outline clearance to the copper clearance, and the next routing run applied that edge clearance to the whole board. Track and via to copper now take `clearanceMm`, Board Outline to track and via takes `edgeClearanceMm`, and zone presets set only Copper/Plane Zone to copper; every other cell keeps its value. A table without row and column labels is left unchanged with an `EASYEDA_SAFE_SPACING_UNLABELLED` warning.
 
 ## 1.3.3 - 2026-11-24
 

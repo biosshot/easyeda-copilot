@@ -1,4 +1,4 @@
-import type { RoutingRules, RoutingRuleValues } from 'eda-copilot-router';
+import type { RoutingDiagnostic, RoutingRules, RoutingRuleValues } from 'eda-copilot-router';
 import type { EasyEdaRoutingApplication } from './easyeda-autoroute-adapter';
 import type {
     PcbDrcBundle,
@@ -227,17 +227,70 @@ function updateViaPreset(candidate: JsonRecord | undefined, values: RoutingRuleV
     });
 }
 
-function updateSpacingPreset(candidate: unknown, clearanceMm: number) {
-    if (Array.isArray(candidate)) {
-        for (const child of candidate) updateSpacingPreset(child, clearanceMm);
-        return;
-    }
-    const item = record(candidate);
-    if (!item) return;
-    for (const [key, child] of Object.entries(item)) {
-        if (key === 'content') item[key] = rewriteNumbers(child, clearanceMm);
-        else updateSpacingPreset(child, clearanceMm);
-    }
+// EasyEDA stores Safe Spacing as a lower-triangular object-type matrix:
+// tables[n].content[r][c] is the clearance between row[r] and column[c].
+// Router rules govern routed copper (tracks, vias) and zones only; other cells
+// (pad to pad, holes, slots, lines, text, outline to pad) keep their value.
+const SPACING_ROUTED_COPPER = new Set(['Track', 'Via']);
+const SPACING_COPPER = new Set([
+    'Track', 'SMD Pad', 'TH Pad', 'SMD Test Point', 'TH Test Point', 'Via', 'Fill Region/Teardrop',
+]);
+const SPACING_ZONE = 'Copper/Plane Zone';
+const SPACING_BOARD_OUTLINE = 'Board Outline';
+
+type SpacingCellValue = (left: string, right: string) => number | undefined;
+
+function labels(value: unknown) {
+    return Array.isArray(value) && value.every(item => typeof item === 'string') ? value as string[] : undefined;
+}
+
+/** Rewrite the labelled cells selected by `cell`; false when the table cannot be addressed by label. */
+function updateSpacingCells(preset: JsonRecord, cell: SpacingCellValue) {
+    const rows = labels(preset.row);
+    const columns = labels(preset.column);
+    const contents = Object.values(record(preset.tables) ?? {})
+        .map(table => record(table)?.content)
+        .filter((content): content is unknown[] => Array.isArray(content));
+    if (!rows?.includes('Track') || !columns?.includes('Track') || !contents.length) return false;
+    for (const content of contents) content.forEach((row, rowIndex) => {
+        const rowName = rows[rowIndex];
+        if (!Array.isArray(row) || rowName === undefined) return;
+        row.forEach((current, columnIndex) => {
+            const columnName = columns[columnIndex];
+            if (typeof current !== 'number' || columnName === undefined) return;
+            const value = cell(rowName, columnName) ?? cell(columnName, rowName);
+            if (value !== undefined) row[columnIndex] = value;
+        });
+    });
+    return true;
+}
+
+function updateSpacingPreset(preset: JsonRecord | undefined, cell: SpacingCellValue, diagnostics: RoutingDiagnostic[]) {
+    if (!preset || updateSpacingCells(preset, cell)) return;
+    const code = 'EASYEDA_SAFE_SPACING_UNLABELLED';
+    if (diagnostics.some(item => item.code === code)) return;
+    diagnostics.push({
+        code,
+        severity: 'warning',
+        message: 'EasyEDA Safe Spacing table has no row/column labels; its clearances were left unchanged.',
+        path: 'Spacing.Safe Spacing',
+    });
+}
+
+function routingSpacingCell(values: RoutingRuleValues): SpacingCellValue {
+    return (left, right) => {
+        if (!SPACING_ROUTED_COPPER.has(left)) return undefined;
+        if (SPACING_COPPER.has(right)) return values.clearanceMm;
+        return right === SPACING_BOARD_OUTLINE && Number.isFinite(values.edgeClearanceMm)
+            ? values.edgeClearanceMm
+            : undefined;
+    };
+}
+
+function zoneSpacingCell(clearanceMm: number): SpacingCellValue {
+    return (left, right) => (
+        left === SPACING_ZONE && (SPACING_COPPER.has(right) || right === SPACING_ZONE) ? clearanceMm : undefined
+    );
 }
 
 function copyFields(source: PcbDrcNetRule | RelationRule, targets: readonly PcbDrcNetRule[], fields = PHYSICAL_FIELDS) {
@@ -252,6 +305,7 @@ function assignPhysicalPresets(
     rule: PcbDrcNetRule | RelationRule,
     values: RoutingRuleValues,
     prefix: string,
+    diagnostics: RoutingDiagnostic[],
 ) {
     const track = createPreset(
         configuration,
@@ -276,7 +330,7 @@ function assignPhysicalPresets(
         'Spacing',
         'Safe Spacing',
         `${prefix}_spacing`,
-        preset => updateSpacingPreset(preset, values.clearanceMm),
+        preset => updateSpacingPreset(preset, routingSpacingCell(values), diagnostics),
     );
     rule['Safe Spacing'] = spacing.name;
 }
@@ -326,6 +380,7 @@ function assignCopperZonePreset(
     netRules: PcbDrcNetRuleEntry[],
     zone: EasyEdaRoutingApplication['zones'][number],
     index: number,
+    diagnostics: RoutingDiagnostic[],
 ) {
     let occurrences = netOccurrences(netRules, zone.net);
     if (!occurrences.length) {
@@ -336,21 +391,9 @@ function assignCopperZonePreset(
 
     if (zone.clearanceMm !== undefined) {
         const spacingName = `copilot_router_zone_${index}_spacing`;
-        const spacing = createPreset(configuration, 'Spacing', 'Safe Spacing', spacingName, preset => {
-            const updateContent = (value: unknown) => {
-                if (Array.isArray(value)) {
-                    for (const child of value) updateContent(child);
-                    return;
-                }
-                const item = record(value);
-                if (!item) return;
-                for (const [key, child] of Object.entries(item)) {
-                    if (key === 'content') item[key] = rewriteNumbers(child, zone.clearanceMm!);
-                    else updateContent(child);
-                }
-            };
-            updateContent(preset);
-        });
+        const spacing = createPreset(configuration, 'Spacing', 'Safe Spacing', spacingName, preset => (
+            updateSpacingPreset(preset, zoneSpacingCell(zone.clearanceMm!), diagnostics)
+        ));
         for (const rule of occurrences) rule['Copper Safe Spacing'] = spacing.name;
     }
 
@@ -375,6 +418,7 @@ function assignCopperZonePreset(
 export function routingZonesToEasyEdaDrcBundle(
     source: PcbDrcBundle,
     zones: EasyEdaRoutingApplication['zones'],
+    diagnostics: RoutingDiagnostic[] = [],
 ): PcbDrcBundle {
     const ruleConfiguration = clone(source.ruleConfiguration);
     const netRules = clone(source.netRules);
@@ -391,7 +435,7 @@ export function routingZonesToEasyEdaDrcBundle(
     }
 
     [...byNet.values()].forEach((zone, index) => {
-        assignCopperZonePreset(ruleConfiguration, netRules, zone, index);
+        assignCopperZonePreset(ruleConfiguration, netRules, zone, index, diagnostics);
     });
     return { ruleConfiguration, netRules };
 }
@@ -889,10 +933,14 @@ export function summarizeEasyEdaDrcBundle(source: PcbDrcBundle): CompactPcbDrcRu
     };
 }
 
-function updateDefaultPhysicalPresets(configuration: JsonRecord, values: RoutingRuleValues) {
+function updateDefaultPhysicalPresets(
+    configuration: JsonRecord,
+    values: RoutingRuleValues,
+    diagnostics: RoutingDiagnostic[],
+) {
     updateTrackPreset(preset(configuration, 'Physics', 'Track', undefined), values);
     updateViaPreset(preset(configuration, 'Physics', 'Via Size', undefined), values);
-    updateSpacingPreset(preset(configuration, 'Spacing', 'Safe Spacing', undefined), values.clearanceMm);
+    updateSpacingPreset(preset(configuration, 'Spacing', 'Safe Spacing', undefined), routingSpacingCell(values), diagnostics);
 }
 
 /** Translate fully materialized EDA-neutral rules to native EasyEDA DRC trees. */
@@ -900,12 +948,13 @@ export function routingRulesToEasyEdaDrcBundle(
     source: PcbDrcBundle,
     sourceRules: RoutingRules,
     rules: RoutingRules,
+    diagnostics: RoutingDiagnostic[] = [],
 ): PcbDrcBundle {
     const ruleConfiguration = clone(source.ruleConfiguration);
     let netRules = clone(source.netRules);
     const changes = diffRoutingRules(sourceRules, rules);
     if (!changes.hasChanges) return { ruleConfiguration, netRules };
-    if (changes.defaultChanged) updateDefaultPhysicalPresets(ruleConfiguration, rules.default);
+    if (changes.defaultChanged) updateDefaultPhysicalPresets(ruleConfiguration, rules.default, diagnostics);
     const valuesByNet = new Map(rules.nets.map(item => [item.net, item.values]));
     const classForNet = new Map<string, NonNullable<RoutingRules['netClasses']>[number]>();
     const classRuleForNet = new Map<string, PcbDrcNetClassRule>();
@@ -913,7 +962,9 @@ export function routingRulesToEasyEdaDrcBundle(
     for (const [index, item] of (rules.netClasses ?? []).entries()) {
         const classRule = ensureNetClass(netRules, item.name, item.nets);
         if (changes.netClasses.has(item.name)) {
-            assignPhysicalPresets(ruleConfiguration, classRule, item.values, `copilot_router_class_${index}`);
+            assignPhysicalPresets(
+                ruleConfiguration, classRule, item.values, `copilot_router_class_${index}`, diagnostics,
+            );
             copyFields(classRule, classRule.sub);
         }
         for (const net of item.nets) {
@@ -938,7 +989,9 @@ export function routingRulesToEasyEdaDrcBundle(
             occurrences = [rule];
         }
         const assignmentRule = clone(occurrences[0]);
-        assignPhysicalPresets(ruleConfiguration, assignmentRule, assignment.values, `copilot_router_net_${index}`);
+        assignPhysicalPresets(
+            ruleConfiguration, assignmentRule, assignment.values, `copilot_router_net_${index}`, diagnostics,
+        );
         copyFields(assignmentRule, occurrences);
     }
 
