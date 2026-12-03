@@ -242,6 +242,7 @@ declare function clearRouting(options?: {
   nets?: "all" | string[];
   /** Alias for nets, retained for natural agent requests. */
   only?: string[];
+  /** tracks: copper lines, arcs and polylines; vias; zones: copper pours and fills. Outline, silkscreen and rule regions are kept. */
   items?: Array<"tracks" | "vias" | "zones">;
 }): void;
 
