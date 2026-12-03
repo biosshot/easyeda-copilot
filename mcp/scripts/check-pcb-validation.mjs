@@ -124,7 +124,8 @@ async function connectEditor() {
                     assert.equal(body.__easyedaCopilotDocumentUuid, 'validation-board', 'Pin reads to the invocation PCB');
                     if (event === 'get-pcb-existing-placement') {
                         const placement = activeInput.existingPlacement;
-                        result = placement ? { ...placement, components: [
+                        // The capture origin is for assembly only; diagnostics stay in the placement frame.
+                        result = placement ? { ...placement, origin: { x: 20, y: 15 }, components: [
                             ...placement.components.map(c => ({ ...c, designator: ' j1 ' })),
                             { designator: 'PCB_ONLY', x: 0, y: 0, rotate: 0, layer: 'bottom' },
                         ] } : null;

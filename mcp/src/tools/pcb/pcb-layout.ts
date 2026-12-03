@@ -16,7 +16,7 @@ import { operationManager, type OperationContext } from '../../operations/manage
 import type { ExplainCircuit } from '@copilot/shared/types/circuit';
 import { managedMutationHandler, targetedToolHandler, toolHandler } from '../handler';
 import { getEdaApiOptions } from '../../utils/eda-api-options';
-import { readPcbLayoutInput } from './pcb-layout-input';
+import { readPcbLayoutInput, type PlacementOrigin } from './pcb-layout-input';
 
 type MakePcbLayoutResponse = {
     content?: string;
@@ -50,6 +50,8 @@ type PcbComponentSizesResponse = {
 
 type StoredPcbLayout = {
     pcb: BackendBoardAssemble;
+    /** EasyEDA position of placement (0, 0); layouts stored without one assemble around (0, 0). */
+    origin?: PlacementOrigin;
     content?: string;
     toolReport?: unknown;
     previewImagePath?: string;
@@ -147,7 +149,7 @@ function rememberPcbLayout(layoutId: string, layout: StoredPcbLayout) {
     if (oldest) storedPcbLayouts.delete(oldest);
 }
 
-async function storeMakePcbLayoutResult(result: MakePcbLayoutResponse) {
+async function storeMakePcbLayoutResult(result: MakePcbLayoutResponse, origin: PlacementOrigin) {
     const runId = randomUUID();
     const layoutId = result.pcb && !result.blockPreview ? runId : undefined;
     const { pngPath: previewImagePath, svgPath: previewSvgPath } = await writePreviewImageFiles(result.preview_image_url, runId);
@@ -156,6 +158,7 @@ async function storeMakePcbLayoutResult(result: MakePcbLayoutResponse) {
     if (result.pcb && layoutId) {
         rememberPcbLayout(layoutId, {
             pcb: result.pcb,
+            origin,
             content: result.content,
             toolReport: result.toolReport,
             previewImagePath,
@@ -238,7 +241,7 @@ async function runPcbLayout(
 ) {
     context.setStage('preparing');
     const apiOptions = await getEdaApiOptions(bridge);
-    const input = await readPcbLayoutInput(bridge, file);
+    const { input, origin } = await readPcbLayoutInput(bridge, file);
     context.signal.throwIfAborted();
 
     context.setStage('placing');
@@ -259,7 +262,7 @@ async function runPcbLayout(
     });
     context.signal.throwIfAborted();
     context.setStage('storing_result');
-    const stored = await storeMakePcbLayoutResult(result);
+    const stored = await storeMakePcbLayoutResult(result, origin);
     return {
         status: 'completed' as const,
         operation_id: context.id,
@@ -273,18 +276,30 @@ async function runPcbLayout(
     };
 }
 
-function toEasyEdaBoardAssemble(board: BackendBoardAssemble): BoardAssemble {
-    // The extension's existing wire format stores relative hole offsets as x/y.
+function toEasyEdaBoardAssemble(board: BackendBoardAssemble, origin: PlacementOrigin = { x: 0, y: 0 }): BoardAssemble {
+    // Placement is centered on the captured outline; add its EasyEDA position to every absolute point.
+    const shift = <T extends PlacementOrigin>(point: T): T => ({ ...point, x: point.x + origin.x, y: point.y + origin.y });
     return {
         ...board,
+        ...(board.board ? { board: { polygon: board.board.polygon.map(shift) } } : {}),
+        ...(board.components ? {
+            components: board.components.map(component => ({
+                ...shift(component),
+                ...(component.designatorText ? { designatorText: shift(component.designatorText) } : {}),
+            })),
+        } : {}),
+        ...(board.tracks ? { tracks: board.tracks.map(track => ({ ...track, points: track.points.map(shift) })) } : {}),
+        ...(board.vias ? { vias: board.vias.map(shift) } : {}),
         ...(board.pads ? {
+            // The extension's existing wire format stores relative hole offsets as x/y; they stay unshifted.
             pads: board.pads.map(pad => ({
-                ...pad,
+                ...shift(pad),
                 ...(pad.hole ? {
                     hole: { diameter: pad.hole.diameter, ...pad.hole.offset },
                 } : {}),
             })),
         } : {}),
+        ...(board.polygons ? { polygons: board.polygons.map(polygon => ({ ...polygon, points: polygon.points.map(shift) })) } : {}),
     };
 }
 
@@ -364,7 +379,7 @@ export function registerPcbLayoutTools(server: McpServer, bridge: Bridge) {
             }
 
             const assembled = await bridge.requestEasyEda('assemble-board', {
-                boardAssemble: toEasyEdaBoardAssemble(layout.pcb),
+                boardAssemble: toEasyEdaBoardAssemble(layout.pcb, layout.origin),
             });
 
             return textResult({

@@ -336,6 +336,8 @@ export async function getPcbExistingPlacement() {
     const normalizeAngle = (angle: number) => ((angle % 360) + 360) % 360;
 
     return {
+        // Placement coordinates are relative to this point; assembly adds it back.
+        origin,
         board: {
             polygon: boardPolygon.map(point => easyEdaPointToPlacement(point, origin)),
         },
