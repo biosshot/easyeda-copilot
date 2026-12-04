@@ -3,7 +3,7 @@ import test from 'node:test';
 
 const empty = { getAll: async () => [] };
 Object.assign(globalThis, {
-    EPCB_LayerId: { TOP: 1, BOTTOM: 2, BOARD_OUTLINE: 11, 1: 'TOP', 2: 'BOTTOM', 11: 'BOARD_OUTLINE' },
+    EPCB_LayerId: { TOP: 1, BOTTOM: 2, BOARD_OUTLINE: 11, MULTI: 12, 1: 'TOP', 2: 'BOTTOM', 11: 'BOARD_OUTLINE', 12: 'MULTI' },
     EPCB_PrimitivePadShapeType: { REGULAR_POLYGON: 'NGON' },
     EPCB_LayerType: { INTERNAL_ELECTRICAL: 'PLANE' },
     eda: {
@@ -70,4 +70,25 @@ test('NGON side count stays dimensionless in preview and V2', async (t) => {
         getState_Metallization: () => true, getState_SpecialPad: () => [] }] };
     const { getPcbRaw } = await import('../src/eda/pcb.ts');
     for (const routing of [false, true]) assert.deepEqual((await getPcbRaw(routing)).pads[0].shape, ['NGON', 2.54, 6]);
+});
+
+test('routing pad-hole capture returns drilled pads with the native plating flag and reads nothing else', async (t) => {
+    const api = (globalThis as unknown as { eda: Record<string, unknown> }).eda;
+    const originalPad = api.pcb_PrimitivePad, originalComponent = api.pcb_PrimitiveComponent;
+    t.after(() => { api.pcb_PrimitivePad = originalPad; api.pcb_PrimitiveComponent = originalComponent; });
+    api.pcb_PrimitiveComponent = { getAll: async () => { throw new Error('component read'); } };
+    const pad = (id: string, hole: unknown, plated: boolean) => ({
+        getState_PrimitiveId: () => id, getState_Pad: () => ['ELLIPSE', 7.874, 7.874],
+        getState_X: () => 100, getState_Y: () => -50, getState_Net: () => '', getState_PadNumber: () => 'TOOL',
+        getState_Layer: () => 12, getState_Rotation: () => 90, getState_Hole: () => hole,
+        getState_HoleOffsetX: () => 0, getState_HoleOffsetY: () => 0, getState_HoleRotation: () => 0,
+        getState_Metallization: () => plated, getState_SpecialPad: () => [],
+    });
+    // getAll() returns free pads and footprint pads alike; both kinds come back.
+    api.pcb_PrimitivePad = { getAll: async () => [pad('npth', ['ROUND', 45.35433], false), pad('smd', null, true), pad('j1-pin', ['ROUND', 39.37008], true)] };
+    const { getPcbPadHoles } = await import('../src/eda/pcb.ts');
+    const holes = await getPcbPadHoles();
+    assert.deepEqual(holes.map(item => [item.id, item.plated, item.x, item.y, item.layer, item.padNumber, item.hole?.data]),
+        [['npth', false, 2.54, -1.27, 'MULTI', 'TOOL', ['ROUND', 1.152]], ['j1-pin', true, 2.54, -1.27, 'MULTI', 'TOOL', ['ROUND', 1]]]);
+    assert.equal(holes[0].rotation, Math.PI / 2);
 });

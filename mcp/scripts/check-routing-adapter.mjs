@@ -136,6 +136,64 @@ for (const source of [notch, reversePath(notch)]) {
 assert.equal(imported.board.pads[2].hole, undefined,
     'autoroute diameter is copper geometry, not drill metadata; importing it must not invent a hole');
 
+// Drills come only from the native pad capture (export-routing-input padHoles).
+// EasyEDA exports a free NPTH tooling pad as a 0.2 mm copper dot whose path is
+// the 1.152 mm hole, with no drill or plating field.
+const nativePad = (overrides) => ({
+    id: 'native', x: 0, y: 0, net: '', padNumber: '1', layer: 'MULTI', rotation: 0, plated: true,
+    shape: ['ELLIPSE', 2.5, 2.5], hole: { data: ['ROUND', 1], offsetX: 0, offsetY: 0, rotation: 0 },
+    ...overrides,
+});
+const holeFixture = structuredClone(fixture);
+holeFixture.components.eFREEPADCOMPONENT = {
+    name: 'd_FREEPADCOMPONENT', footprint: 'FREEPADFOOTPRINT', layer: 1, location: [0, 0], rotation: 0,
+    nets: { e1: '' },
+};
+holeFixture.footprints.FREEPADFOOTPRINT = { pads: { e1: {
+    number: 'TOOL', layers: [1, 2], location: [3, 3], diameter: 0.2,
+    path: [[3.576, 3], [2.424, 3, -180], [3.576, 3, -180]],
+} } };
+const toolingHole = nativePad({
+    id: 'e1', x: 3, y: 3, padNumber: 'TOOL', plated: false,
+    shape: ['ELLIPSE', 0.2, 0.2], hole: { data: ['ROUND', 1.152], offsetX: 0, offsetY: 0, rotation: 0 },
+});
+const thtHole = nativePad({ id: 'j1', x: -2, y: 0, net: 'SIG_N' });
+const holeImport = adapter.importEasyEdaAutorouteJson(holeFixture, { padHoles: [toolingHole, thtHole] });
+assert.ok(holeImport.board, JSON.stringify(holeImport.diagnostics));
+const toolingPad = holeImport.board.pads.find(item => item.component === 'eFREEPADCOMPONENT');
+assert.deepEqual(toolingPad.shape, { kind: 'circle', diameterMm: 0.2 }, 'copper stays the 0.2 mm dot');
+assert.deepEqual(toolingPad.hole, { shape: 'round', diameterMm: 1.152, plated: false },
+    'a free NPTH pad must reach the router with its native drill and plating flag');
+assert.deepEqual(holeImport.board.pads.find(item => item.component === 'J1').hole,
+    { shape: 'round', diameterMm: 1, plated: true }, 'a PTH pad must reach the router as plated');
+assert.equal(holeImport.board.pads.filter(item => item.component === 'U1').some(item => item.hole), false);
+assert.equal(holeImport.diagnostics.some(item => item.code === 'EASYEDA_PAD_HOLE_UNMATCHED'), false);
+
+// A drill offset and slot angle are native pad-local; a pad turned inside its
+// footprint keeps them in the board frame. A phantom hole on a single-layer
+// POLYGON pad is ignored, as in V2; a drill matching no pad is reported.
+const slotHoleImport = adapter.importEasyEdaAutorouteJson(fixture, { padHoles: [
+    nativePad({ x: -2, y: 0, net: 'SIG_N', rotation: Math.PI / 2,
+        hole: { data: ['SLOT', 0.6, 1.4], offsetX: 0.1, offsetY: 0.2, rotation: 0 } }),
+    nativePad({ x: 1, y: 3, padNumber: '1', layer: 'TOP', shape: ['POLYGON', []] }),
+    nativePad({ x: 4, y: 4, padNumber: 'MH' }),
+] });
+assert.ok(slotHoleImport.board, JSON.stringify(slotHoleImport.diagnostics));
+assert.deepEqual(slotHoleImport.board.pads[2].hole, {
+    shape: 'slot', diameterMm: 0.6, slotLengthMm: 0.8, offset: { x: -0.2, y: -0.1 }, rotationDeg: -90, plated: true,
+});
+assert.equal(slotHoleImport.board.pads[0].hole, undefined, 'a single-layer POLYGON pad has no drill');
+assert.ok(slotHoleImport.diagnostics.some(item => item.code === 'EASYEDA_PAD_HOLE_UNMATCHED'
+    && item.message.startsWith('1 native pad hole(s)') && item.message.includes('MH at (4, 4)')));
+// A capture without holes is never silent: a failed read names its reason,
+// an older extension that ignores padHoles gets the update hint.
+assert.deepEqual(adapter.easyEdaPadHoleCaptureDiagnostics([]), []);
+const failedRead = adapter.easyEdaPadHoleCaptureDiagnostics(undefined, 'getState_Hole is not a function');
+assert.equal(failedRead.length, 1);
+assert.equal(failedRead[0].code, 'EASYEDA_PAD_HOLES_UNAVAILABLE');
+assert.match(failedRead[0].message, /failed \(getState_Hole is not a function\); the router ran without drills/);
+assert.match(adapter.easyEdaPadHoleCaptureDiagnostics(undefined)[0].message, /update or reload/);
+
 const fourLayerPadFixture = structuredClone(fixture);
 fourLayerPadFixture.footprints.tht.pads.p0.layers = [1, 2, 15, 16];
 const fourLayerPadImport = adapter.importEasyEdaAutorouteJson(fourLayerPadFixture);

@@ -9,11 +9,13 @@ import {
     type RoutingResult,
 } from 'eda-copilot-router';
 import { PcbDrcBundleSchema, type PcbDrcBundle } from '@copilot/shared/types/pcb/drc.js';
+import { RawPcbPadSchema } from '@copilot/shared/types/pcb/raw.js';
 import type { Bridge } from '../bridge';
 import { operationManager, type OperationContext } from '../operations/manager';
 import { TEMP_DIR } from '../utils/dirs';
 import { readRoutingProgress } from './routing-progress';
 import {
+    easyEdaPadHoleCaptureDiagnostics,
     importEasyEdaAutorouteJson,
     routingResultToEasyEdaApplication,
 } from './easyeda-autoroute-adapter';
@@ -85,10 +87,14 @@ async function executeRoutingOperation(
     context.signal.throwIfAborted();
 
     context.setStage('exporting');
-    const capture = record(await bridge.requestEasyEda('export-routing-input', {}));
+    // The autoroute JSON has no drills or plating; ask for the native drilled pads only.
+    const capture = record(await bridge.requestEasyEda('export-routing-input', { padHoles: true }));
     const source = typeof capture?.text === 'string' ? capture.text : '';
     if (!capture || !source) throw new Error('EasyEDA returned empty autoroute JSON.');
     await writeFile(join(artifactsDirectory, 'easyeda-routing-input.json'), source);
+    const padHoles = capture.padHoles === undefined ? undefined : RawPcbPadSchema().array().parse(capture.padHoles);
+    const captureDiagnostics: RoutingDiagnostic[] = easyEdaPadHoleCaptureDiagnostics(padHoles, capture.padHolesError);
+    if (padHoles) await writeFile(join(artifactsDirectory, 'easyeda-pad-holes.json'), `${JSON.stringify(padHoles)}\n`);
     const nativeDrc = PcbDrcBundleSchema().parse(capture.drc) as PcbDrcBundle;
     await writeFile(
         join(artifactsDirectory, 'easyeda-drc-input.json'),
@@ -99,6 +105,7 @@ async function executeRoutingOperation(
     context.setStage('importing');
     const imported = importEasyEdaAutorouteJson(JSON.parse(source) as unknown, {
         ...(program.clearRouting ? { clearRouting: program.clearRouting } : {}),
+        ...(padHoles ? { padHoles } : {}),
     });
     if (!imported.board) {
         throw new Error(`EasyEDA routing import failed:\n${diagnosticsMessage(imported.diagnostics)}`);
@@ -153,7 +160,7 @@ async function executeRoutingOperation(
     // of losing them when the router returns successfully.
     const application = {
         ...translatedApplication,
-        diagnostics: [...imported.diagnostics, ...translatedApplication.diagnostics],
+        diagnostics: [...captureDiagnostics, ...imported.diagnostics, ...translatedApplication.diagnostics],
     };
     await writeFile(
         join(artifactsDirectory, 'easyeda-routing-application.json'),
