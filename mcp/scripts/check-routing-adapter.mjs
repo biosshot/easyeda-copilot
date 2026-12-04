@@ -451,6 +451,31 @@ const sourceRoutingRules = {
     default: sourceValues,
     nets: ['SIG', 'SIG_N', 'MATCH_A', 'MATCH_B'].map(net => ({ net, values: sourceValues })),
 };
+// EasyEDA's Safe Spacing preset: 13 labelled rows, 12 labelled columns, stored
+// lower-triangular (content[row][column] for column <= row; no outline/outline cell).
+const SAFE_SPACING_OBJECTS = [
+    'Track', 'SMD Pad', 'TH Pad', 'SMD Test Point', 'TH Test Point', 'Via', 'Fill Region/Teardrop',
+    'Copper/Plane Zone', 'Slot Region', 'Line', 'Text/Image', 'Board Outline', 'Hole',
+];
+function safeSpacingPreset({ copper, boardOutline, zone = 0.254, hole = 0.176, other = 0.152 }) {
+    const column = SAFE_SPACING_OBJECTS.slice(0, -1);
+    const content = SAFE_SPACING_OBJECTS.map((rowName, rowIndex) => column
+        .slice(0, rowName === 'Board Outline' ? rowIndex : rowIndex + 1)
+        .map((columnName, columnIndex) => {
+            if (rowName === 'Copper/Plane Zone' || columnName === 'Copper/Plane Zone') return zone;
+            if (rowName === 'Hole') return hole;
+            if (rowName === 'Board Outline') return boardOutline;
+            return rowIndex < 7 && columnIndex < 7 ? copper : other;
+        }));
+    return {
+        editName: 'default', unit: 'mm', isSetDefault: true, column, row: SAFE_SPACING_OBJECTS, status: 0,
+        tables: { 1: { status: 1, content } },
+    };
+}
+function spacingCell(preset, left, right) {
+    const at = (row, column) => preset.tables['1'].content[preset.row.indexOf(row)]?.[preset.column.indexOf(column)];
+    return at(left, right) ?? at(right, left);
+}
 const nativeDrcFixture = {
     ruleConfiguration: {
         Physics: {
@@ -460,7 +485,7 @@ const nativeDrcFixture = {
             'Net Length Tolerance': { default: { editName: 'default', isSetDefault: true, netLengthTolerance: 1 } },
             'Differential Pair': { default: { editName: 'default', isSetDefault: true, strokeWidthTables: { 1: [0.2] }, diffPairSpacingTables: { 1: [0.2] }, differentailPairLenTolerMax: 1 } },
         },
-        Spacing: { 'Safe Spacing': { default: { editName: 'default', isSetDefault: true, tables: { 1: { content: [[0.2, 0.2]] } } } } },
+        Spacing: { 'Safe Spacing': { default: safeSpacingPreset({ copper: 0.2, boardOutline: 0.5 }) } },
         Plane: {
             'Copper Zone': {
                 default: {
@@ -617,10 +642,9 @@ Object.assign(existingVia, {
     viaInnerdiameterMax: 0.3499993,
 });
 existingPresetDrc.ruleConfiguration.Physics['Via Size'].existing_via = existingVia;
-const existingSpacing = structuredClone(existingPresetDrc.ruleConfiguration.Spacing['Safe Spacing'].default);
+const existingSpacing = structuredClone(translated.ruleConfiguration.Spacing['Safe Spacing'].copilot_router_class_0_spacing);
 existingSpacing.editName = 'existing_spacing';
-existingSpacing.isSetDefault = false;
-existingSpacing.tables['1'].content = [[0.2199996, 0.2199996]];
+existingSpacing.tables['1'].content = existingSpacing.tables['1'].content.map(row => row.map(value => value - 4e-7));
 existingPresetDrc.ruleConfiguration.Spacing['Safe Spacing'].existing_spacing = existingSpacing;
 const reusedExistingPresets = drcAdapter.routingRulesToEasyEdaDrcBundle(
     existingPresetDrc, sourceRoutingRules, targetRoutingRules,
@@ -655,7 +679,7 @@ assert.equal(zonePreset.form.singleLayerPadModel.data['1'].lineClearance, 0.26);
 assert.equal(zonePreset.form.singleLayerPadModel.data['1'].lineWidth, 0.31);
 assert.equal(zonePreset.form.multiLayerPadModel.data['1'].lineAngle, 90);
 assert.equal(
-    zoneDrc.ruleConfiguration.Spacing['Safe Spacing'].copilot_router_zone_0_spacing.tables['1'].content[0][0],
+    spacingCell(zoneDrc.ruleConfiguration.Spacing['Safe Spacing'].copilot_router_zone_0_spacing, 'Copper/Plane Zone', 'Track'),
     0.24,
 );
 const conflictingZoneDrc = drcAdapter.routingZonesToEasyEdaDrcBundle(nativeDrcFixture, [
@@ -749,6 +773,78 @@ assert.equal(
     1,
     'an incremental per-net edit must not duplicate the native net root',
 );
+
+// Safe Spacing writes set only the cells a router rule governs.
+const spacingSourceDrc = structuredClone(nativeDrcFixture);
+spacingSourceDrc.ruleConfiguration.Spacing['Safe Spacing'].default = safeSpacingPreset({ copper: 0.152, boardOutline: 0.3 });
+const spacingSource = spacingSourceDrc.ruleConfiguration.Spacing['Safe Spacing'].default;
+const importedSpacingValues = { ...sourceValues, clearanceMm: 0.152, edgeClearanceMm: 0.3 };
+const spacingSourceRules = {
+    default: importedSpacingValues,
+    nets: ['SIG', 'SIG_N', 'MATCH_A'].map(net => ({ net, values: importedSpacingValues })),
+};
+const netSpacing = (bundle, net) => bundle.ruleConfiguration.Spacing['Safe Spacing'][
+    bundle.netRules.flatMap(rule => rule.type === 'net' ? [rule] : rule.sub ?? []).find(rule => rule.name === net)['Safe Spacing']
+];
+
+const pairOnlyValues = { ...importedSpacingValues, differential: { trackWidthMm: 0.2, gapMm: 0.152 } };
+const pairOnlyBundle = drcAdapter.routingRulesToEasyEdaDrcBundle(spacingSourceDrc, spacingSourceRules, {
+    ...spacingSourceRules,
+    nets: spacingSourceRules.nets.map(item => item.net === 'MATCH_A' ? item : { ...item, values: pairOnlyValues }),
+    differentialPairs: [{ id: 'pair', positive: 'SIG', negative: 'SIG_N' }],
+});
+const pairSpacing = netSpacing(pairOnlyBundle, 'SIG');
+assert.equal(spacingCell(pairSpacing, 'Track', 'Track'), 0.152);
+assert.equal(spacingCell(pairSpacing, 'Board Outline', 'Track'), 0.3, 'a diffPair must not lower the imported edge clearance');
+assert.deepEqual(pairSpacing.tables['1'].content[12], spacingSource.tables['1'].content[12], 'the Hole row keeps its values');
+assert.deepEqual(pairSpacing.tables['1'], spacingSource.tables['1'], 'unchanged clearances leave the whole table unchanged');
+const pairSummary = drcAdapter.summarizeEasyEdaDrcBundle(pairOnlyBundle);
+assert.equal((pairSummary.netOverrides?.SIG?.clearanceMm ?? pairSummary.global.clearanceMm).trackBoard, 0.3);
+
+const edgeValues = { ...importedSpacingValues, clearanceMm: 0.2, edgeClearanceMm: 0.5 };
+const edgeBundle = drcAdapter.routingRulesToEasyEdaDrcBundle(spacingSourceDrc, spacingSourceRules, {
+    ...spacingSourceRules,
+    nets: [
+        { net: 'SIG', values: edgeValues },
+        { net: 'SIG_N', values: { ...edgeValues, edgeClearanceMm: 0.4 } },
+        { net: 'MATCH_A', values: edgeValues },
+    ],
+});
+const edgeSpacing = netSpacing(edgeBundle, 'SIG');
+for (const [left, right, expected] of [
+    ['Track', 'Track', 0.2], ['Via', 'SMD Pad', 0.2], ['Track', 'Fill Region/Teardrop', 0.2],
+    ['Board Outline', 'Track', 0.5], ['Board Outline', 'Via', 0.5],
+    ['SMD Pad', 'SMD Pad', 0.152], ['Board Outline', 'SMD Pad', 0.3],
+    ['Copper/Plane Zone', 'Track', 0.254], ['Hole', 'Track', 0.176], ['Slot Region', 'Track', 0.152],
+]) assert.equal(spacingCell(edgeSpacing, left, right), expected, `${left} x ${right}`);
+assert.equal(netSpacing(edgeBundle, 'MATCH_A'), edgeSpacing, 'equal rules share one Safe Spacing preset');
+assert.notEqual(netSpacing(edgeBundle, 'SIG_N'), edgeSpacing, 'a different edge clearance needs its own preset');
+assert.equal(spacingCell(netSpacing(edgeBundle, 'SIG_N'), 'Board Outline', 'Track'), 0.4);
+
+const zoneSpacingBundle = drcAdapter.routingZonesToEasyEdaDrcBundle(spacingSourceDrc, application.zones);
+const zoneSpacing = zoneSpacingBundle.ruleConfiguration.Spacing['Safe Spacing'][
+    zoneSpacingBundle.netRules.find(rule => rule.type === 'net' && rule.name === 'SIG')['Copper Safe Spacing']
+];
+for (const [left, right, expected] of [
+    ['Copper/Plane Zone', 'Track', 0.24], ['Copper/Plane Zone', 'SMD Pad', 0.24], ['Copper/Plane Zone', 'Copper/Plane Zone', 0.24],
+    ['Track', 'Track', 0.152], ['Board Outline', 'Track', 0.3], ['Hole', 'Copper/Plane Zone', 0.254],
+]) assert.equal(spacingCell(zoneSpacing, left, right), expected, `zone preset ${left} x ${right}`);
+assert.deepEqual(zoneSpacing.tables['1'].content[12], spacingSource.tables['1'].content[12], 'zone writes keep the Hole row');
+
+const unlabelledDrc = structuredClone(spacingSourceDrc);
+unlabelledDrc.ruleConfiguration.Spacing['Safe Spacing'].default = {
+    editName: 'default', isSetDefault: true, tables: { 1: { content: [[0.127, 0.127]] } },
+};
+const unlabelledDiagnostics = [];
+const unlabelledBundle = drcAdapter.routingRulesToEasyEdaDrcBundle(unlabelledDrc, spacingSourceRules, {
+    default: edgeValues, nets: spacingSourceRules.nets.map(item => ({ ...item, values: edgeValues })),
+}, unlabelledDiagnostics);
+assert.deepEqual(
+    Object.values(unlabelledBundle.ruleConfiguration.Spacing['Safe Spacing']).map(preset => preset.tables['1'].content),
+    [[[0.127, 0.127]], [[0.127, 0.127]]],
+    'a table without row/column labels is left unchanged',
+);
+assert.deepEqual(unlabelledDiagnostics.map(item => [item.code, item.severity]), [['EASYEDA_SAFE_SPACING_UNLABELLED', 'warning']]);
 
 process.stdout.write('EasyEDA routing adapter: ok\n');
 

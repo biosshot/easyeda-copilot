@@ -164,11 +164,12 @@ async function executeRoutingOperation(
     const zonesWithDrc = application.zones.filter(zone => (
         zone.clearanceMm !== undefined || zone.connection !== undefined || zone.padConnection !== undefined
     ));
+    const drcDiagnostics: RoutingDiagnostic[] = [];
     let bundle = shouldApplyDrc && ruleChanges.hasChanges
-        ? routingRulesToEasyEdaDrcBundle(nativeDrc, sourceRules, result.rules)
+        ? routingRulesToEasyEdaDrcBundle(nativeDrc, sourceRules, result.rules, drcDiagnostics)
         : undefined;
     if (zonesWithDrc.length) {
-        bundle = routingZonesToEasyEdaDrcBundle(bundle ?? nativeDrc, zonesWithDrc);
+        bundle = routingZonesToEasyEdaDrcBundle(bundle ?? nativeDrc, zonesWithDrc, drcDiagnostics);
     }
     context.signal.throwIfAborted();
 
@@ -185,7 +186,7 @@ async function executeRoutingOperation(
         return applied;
     });
     const applied = record(await context.applyResult());
-    const diagnosticSummary = compactRoutingDiagnostics(application.diagnostics);
+    const diagnosticSummary = compactRoutingDiagnostics([...application.diagnostics, ...drcDiagnostics]);
     const openNetNames = result.metrics.openNets ?? [];
     const visibleOpenNetNames = openNetNames.slice(0, ROUTING_DIAGNOSTIC_LIMIT);
     const pours = record(applied?.pours);
