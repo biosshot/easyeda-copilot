@@ -46,3 +46,13 @@ test('text that is not File Source is compared verbatim', () => {
     assert.deepEqual(compareDocumentSources('plain source', 'plain source'), { equal: true });
     assert.deepEqual(compareDocumentSources('plain source', 'other source'), { equal: false });
 });
+
+test('a schematic ATTR zIndex is not compared (loading rewrites null to -2, -1, 0 or 2); its value is', () => {
+    const attr = (zIndex: unknown, value = '') =>
+        `{"type":"ATTR","id":"e7","ticket":3}||{"parentId":"e5","key":"Unique ID","value":"${value}","keyVisible":false,"valueVisible":false,"zIndex":${JSON.stringify(zIndex)}}`;
+    const sch = (...records: string[]) => source('{"type":"DOCHEAD"}||{"docType":"SCH_PAGE","uuid":"page-1"}', ...records);
+    assert.deepEqual(compareDocumentSources(sch(attr(null)), sch(attr(-2))), { equal: true });
+    assert.deepEqual(compareDocumentSources(sch(attr(null)), sch(attr(0))), { equal: true });
+    assert.deepEqual(compareDocumentSources(sch(attr(null)), sch(attr(2))), { equal: true });
+    assert.deepEqual(compareDocumentSources(sch(attr(null)), sch(attr(-2, 'x'))).difference?.changed, { ATTR: 1 });
+});

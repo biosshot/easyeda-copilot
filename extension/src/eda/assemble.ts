@@ -340,6 +340,8 @@ export async function deleteCopilotBlockBoxes() {
     if (markedTexts.length && !await eda.sch_PrimitiveText.delete(markedTexts)) {
         throw new Error("Failed to delete old Copilot block texts");
     }
+    // Deleted IDs let a later automatic rollback recognise these removals as its own.
+    return [...markedRectangles, ...markedTexts].map(primitive => primitive.getState_PrimitiveId());
 }
 
 // const confirmationMessage = (...args: Parameters<typeof eda.sys_Dialog.showConfirmationMessage>) => {

@@ -42,3 +42,12 @@ test('invalid and nested scopes fail before a baseline or body is created',async
     assert.ok((await f.run({action:'begin',sessionId:'a',name:'x',documentUuid:'pcb'})).error);
     assert.equal(f.count,1);
 });
+test('only the automatic baseline before execution may reuse an unchanged checkpoint', async () => {
+    const calls: unknown[][] = [];
+    const scopes = new CheckpointScopes({ save: async (...args: unknown[]) => { calls.push(args); return `cp-${calls.length}`; }, pin() {}, unpin() {} });
+    const api = { dmt_SelectControl: { getCurrentDocumentInfo: async () => ({ uuid: 'pcb' }) } };
+    await scopes.execute({ code: 'return 1' }, api, 1);
+    await scopes.execute({ code: 'return 1', checkpointScope: { action: 'begin', sessionId: 's', name: 'Named scope' } }, api, 1);
+    assert.deepEqual(calls[0], [false, 'Before JavaScript execution', { reuseUnchanged: true }]);
+    assert.deepEqual(calls[1], [false, 'Named scope']);
+});

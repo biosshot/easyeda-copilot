@@ -20,7 +20,7 @@ export interface SourceComparison {
 
 // The editor regenerates these header fields on every export
 // (see mcp/docs/execution/file-source.md); they do not describe the design.
-const REGENERATED_HEADER_FIELDS = new Set(['client', 'version', 'updateTime']);
+export const REGENERATED_HEADER_FIELDS: ReadonlySet<string> = new Set(['client', 'version', 'updateTime']);
 
 function canonical(value: unknown): string {
     if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
@@ -30,6 +30,31 @@ function canonical(value: unknown): string {
             .join(',')}}`;
     }
     return JSON.stringify(value) ?? 'undefined';
+}
+
+const LAYER_DISPLAY_FIELDS = ['activeColor', 'inactiveColor', 'activateTransparency', 'inactiveTransparency'];
+
+/**
+ * A record's inner fields without what loading a source rewrites without changing the design.
+ * PCB: layer display colours (a malformed colour is repaired, inactive colours are recomputed) and
+ * rule selectors, which gain `["default", null]` entries for rules left at their default.
+ * Schematic: an ATTR's zIndex (stacking order of its text). Loading a source rewrites a null zIndex to -2, -1, 0 or 2
+ * depending on the attribute ("Unique ID", a flag's "Relevance", a wire's "NET"), so it is not compared at all.
+ */
+export function withoutLoadRewrites(type: string, inner: SourceRecord['inner']): SourceRecord['inner'] {
+    if (inner && type === 'ATTR' && 'zIndex' in inner) {
+        const { zIndex: _zIndex, ...rest } = inner as Record<string, unknown>;
+        return rest as SourceRecord['inner'];
+    }
+    if (!inner || (type !== 'LAYER' && type !== 'RULE_SELECTOR')) return inner;
+    const copy: Record<string, unknown> = { ...inner };
+    if (type === 'LAYER') for (const field of LAYER_DISPLAY_FIELDS) delete copy[field];
+    const rules = copy.ruleKeyValue;
+    if (type === 'RULE_SELECTOR' && rules && typeof rules === 'object' && !Array.isArray(rules)) {
+        copy.ruleKeyValue = Object.fromEntries(Object.entries(rules)
+            .filter(([, value]) => !(Array.isArray(value) && value.length === 2 && value[0] === 'default' && value[1] === null)));
+    }
+    return copy;
 }
 
 function recordType(record: SourceRecord) {
@@ -42,11 +67,12 @@ function recordKey(record: SourceRecord) {
 
 /**
  * Record content without fields the editor rewrites on its own: the change
- * counter `ticket` and the regenerated DOCHEAD metadata.
+ * counter `ticket`, the regenerated DOCHEAD metadata and the load rewrites
+ * of {@link withoutLoadRewrites}.
  */
 function recordContent(record: SourceRecord) {
     const { ticket: _ticket, ...outer } = record.outer;
-    let inner = record.inner;
+    let inner = withoutLoadRewrites(recordType(record), record.inner);
     if (inner && recordType(record) === 'DOCHEAD') {
         inner = Object.fromEntries(Object.entries(inner).filter(([key]) => !REGENERATED_HEADER_FIELDS.has(key)));
     }
@@ -69,8 +95,9 @@ function increment(counts: Record<string, number>, type: string, amount = 1) {
 }
 
 /**
- * Compare two File Source snapshots as sets of records. Record order, tickets
- * and the regenerated DOCHEAD fields are ignored; everything else must match.
+ * Compare two File Source snapshots as sets of records. Record order, key
+ * order, tickets, the regenerated DOCHEAD fields and the load rewrites of
+ * {@link withoutLoadRewrites} are ignored; everything else must match.
  * Text that is not File Source is compared verbatim.
  */
 export function compareDocumentSources(expected: string, actual: string): SourceComparison {

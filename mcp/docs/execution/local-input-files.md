@@ -11,12 +11,15 @@ Local computation can still feed native edits without pasting large data into to
   "file_path": "D:/project/apply.js",
   "input_files": {
     "source": { "path": "D:/project/edited-source.txt", "encoding": "utf8" },
-    "geometry": { "path": "D:/project/geometry.json" }
+    "geometry": { "path": "D:/project/geometry.json", "encoding": "json" },
+    "ids": "D:/project/ids.txt"
   }
 }
 ```
 
-The script reads `inputs.source` as text and `JSON.parse(inputs.geometry)` as geometry data. Without input files, `inputs` is an empty object. Files require absolute paths on the MCP host; only UTF-8 is supported, and it is the default encoding. BOM and line endings are preserved. Files are passed as function arguments, not interpolated into JavaScript code. File contents never need to be echoed into model context.
+A value can be an object `{ "path": ... }` or just the absolute path string; both read the file as UTF-8 text.
+
+The script reads `inputs.source` and `inputs.ids` as text and `inputs.geometry` as the parsed geometry object: no `JSON.parse` in the script. Without input files, `inputs` is an empty object. Files require absolute paths on the MCP host and are read as UTF-8. With the default `"utf8"` encoding the text is passed as is: BOM, line endings and a trailing newline are preserved, so trim scalar values such as IDs. With `"json"`, MCP parses the file before anything is sent (a leading BOM is dropped); malformed JSON fails in the input phase, before any checkpoint, with a message naming the input and its path. The script then receives the parsed value. Files are passed as function arguments, not interpolated into JavaScript code. File contents never need to be echoed into model context.
 
 Script size is limited to 64 MiB in UTF-8 bytes; input files have a separate combined 512 MiB limit. MCP validates file types, aggregate size and UTF-8 before dispatch, and rechecks actual bytes after reading. Read/validation failures do not create a checkpoint or execute code. Both the MCP server and extension must be updated for this interface.
 

@@ -28,7 +28,8 @@ export function abortable<T>(promise: Promise<T>, signal?: AbortSignal, onAbort?
     });
 }
 
-export type OperationTarget = { instanceId: string; documentUuid?: string };
+/** addressDocument: documentUuid was requested by the caller, so EasyEDA opens it per command instead of requiring it active. */
+export type OperationTarget = { instanceId: string; documentUuid?: string; addressDocument?: true };
 const targetContext = new AsyncLocalStorage<OperationTarget>();
 export const currentTarget = () => targetContext.getStore();
 export function withTarget<T>(target: OperationTarget | undefined, action: () => T): T {

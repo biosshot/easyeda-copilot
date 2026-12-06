@@ -4,6 +4,7 @@ import { readFile, stat } from 'node:fs/promises';
 import { Blob, File } from 'node:buffer';
 import { basename, isAbsolute } from 'node:path';
 import { ProxyBridge, type EasyEdaInstance } from '../bridge/index';
+import { asPageLockedError } from '../bridge/page-leases';
 import { EXECUTE_JS_MAX_CODE_BYTES, EXECUTE_JS_MAX_INPUT_BYTES, type ExecuteJsWireResult } from '@copilot/shared/types/execute-js';
 import { remoteRuntime } from './runtime';
 export * from './units';
@@ -24,14 +25,17 @@ export interface ConnectOptions {
     /** Omit to bind to the current document; null explicitly permits document switching. */
     documentUuid?: string | null;
     timeoutMs?: number;
-    /** One checkpoint for the whole Node.js script by default. false keeps checkpoint-per-request behavior. */
+    /** One checkpoint for the whole Node.js script by default. false: each request gets its own automatic baseline, reused while the document is unchanged. */
     checkpointScope?: string | false;
+    /** Act as this page-lease client, e.g. `locked_by.client_id` from the agent's own lock_page. Defaults to a fresh ID. */
+    clientId?: string;
 }
 export interface ExecuteJsOptions {
     code?: string;
     file_path?: string;
     inputs?: Record<string, string>;
-    input_files?: Record<string, { path: string; encoding?: 'utf8' }>;
+    /** A bare absolute path string is the same as { path }. */
+    input_files?: Record<string, string | { path: string; encoding?: 'utf8' }>;
 }
 
 export async function encode(value: any, session?: Session, seen = new Set<any>()): Promise<any> {
@@ -198,12 +202,21 @@ export class Session {
             const checkpointScope = scopeRequest ?? (this.scope ? { action: 'use', sessionId: this.id, token: this.scope.token } : undefined);
             reply = await this.bridge.requestEasyEda('execute-js', { code, inputs, ...(checkpointScope ? { checkpointScope } : {}) }, this.timeoutMs, this.instanceId) as ExecuteJsWireResult;
         } catch (error) {
+            // A page lease refusal happens before the editor runs anything; the session stays usable.
+            const locked = asPageLockedError(error);
+            if (locked) throw new SdkError(locked.message);
             this.broken = true;
             this.bridge.close();
             throw new SdkError(`${String(error)}. Execution may still be running; do not automatically retry.`, null, true);
         }
         this.lastCheckpoint = reply.checkpoint;
         this.scopeReply = reply.checkpointScope;
+        if (reply.error && reply.pending) {
+            // The script is still running in the editor: same unknown outcome as a transport timeout.
+            this.broken = true;
+            this.bridge.close();
+            throw new SdkError(`${reply.error.phase}: ${reply.error.message} Execution is still running; do not automatically retry.`, reply.checkpoint, true);
+        }
         if (reply.error) throw new SdkError(`${reply.error.phase}: ${reply.error.message}`, reply.checkpoint);
         if (!reply.result) throw new SdkError('Empty execute-js result', reply.checkpoint);
         return reply.result;
@@ -232,8 +245,12 @@ export class Session {
         if (Object.values(inputs).some(v => typeof v !== 'string')) throw new SdkError('Legacy inputs must be strings');
         let size = Object.values(inputs).reduce((sum, value) => sum + Buffer.byteLength(value), 0);
         if (size > EXECUTE_JS_MAX_INPUT_BYTES) throw new SdkError('SDK inputs exceed 512 MiB');
-        for (const [name, file] of Object.entries(options.input_files ?? {})) {
-            if (file.encoding !== undefined && file.encoding !== 'utf8') throw new SdkError('input_files encoding must be utf8');
+        for (const [name, entry] of Object.entries(options.input_files ?? {})) {
+            // Same input forms as the execute_js tool: a bare path string or { path, encoding }.
+            const file: { path?: unknown; encoding?: unknown } | undefined = typeof entry === 'string' ? { path: entry } : entry;
+            if (file?.encoding === 'json') throw new SdkError('input_files encoding "json" is an execute_js tool option; in the SDK read and parse the file, then pass the value to session.eval(code, inputs)');
+            if (file?.encoding !== undefined && file.encoding !== 'utf8') throw new SdkError('input_files encoding must be utf8');
+            if (typeof file?.path !== 'string') throw new SdkError('input_files values must be a path string or { path }');
             size -= Buffer.byteLength(inputs[name] ?? '');
             inputs[name] = await readInput(file.path, EXECUTE_JS_MAX_INPUT_BYTES - size);
             size += Buffer.byteLength(inputs[name]);
@@ -366,7 +383,10 @@ export async function listInstances(options: Pick<ConnectOptions, 'url'> = {}): 
 export async function connect(options: ConnectOptions = {}): Promise<Session> {
     const timeout = options.timeoutMs ?? TIMEOUT_POLICY.executeJsMs;
     if (!Number.isFinite(timeout) || timeout <= 0 || timeout > 2_147_482_647) throw new SdkError('timeoutMs must be positive and fit a JavaScript timer');
-    const bridge = new ProxyBridge(url(options), () => undefined);
+    if (options.clientId !== undefined && (typeof options.clientId !== 'string' || !options.clientId.trim() || options.clientId.length > 200)) {
+        throw new SdkError('clientId must be a nonempty string of at most 200 characters');
+    }
+    const bridge = new ProxyBridge(url(options), () => undefined, options.clientId?.trim());
     let session: Session | undefined;
     try {
         await bridge.connect();

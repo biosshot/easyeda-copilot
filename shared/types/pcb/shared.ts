@@ -98,3 +98,34 @@ export const PcbPointSchema = () => z.object({
 
 export type PcbLayerName = z.infer<ReturnType<typeof PcbLayerNameSchema>>;
 export type PcbPoint = z.infer<ReturnType<typeof PcbPointSchema>>;
+/** Native EPCB_LayerId values (pro-api-types 0.2.x), so code without the editor enums can name layers. */
+const FIXED_LAYER_IDS: Record<string, number> = {
+    TOP: 1, BOTTOM: 2, TOP_SILKSCREEN: 3, BOTTOM_SILKSCREEN: 4, TOP_SOLDER_MASK: 5, BOTTOM_SOLDER_MASK: 6,
+    TOP_PASTE_MASK: 7, BOTTOM_PASTE_MASK: 8, TOP_ASSEMBLY: 9, BOTTOM_ASSEMBLY: 10, BOARD_OUTLINE: 11, MULTI: 12,
+    DOCUMENT: 13, MECHANICAL: 14, RATLINE: 57, TOP_STIFFENER: 58, BOTTOM_STIFFENER: 59,
+};
+
+/** Layer id for a layer name ("TOP", "INNER_3", "CUSTOM_2") or an id; undefined when unknown. */
+export function pcbLayerId(layer: string | number): number | undefined {
+    if (typeof layer === 'number') return Number.isInteger(layer) && layer > 0 ? layer : undefined;
+    const name = layer.trim().toUpperCase();
+    if (name in FIXED_LAYER_IDS) return FIXED_LAYER_IDS[name];
+    const inner = /^INNER_(\d+)$/.exec(name);
+    if (inner && Number(inner[1]) >= 1 && Number(inner[1]) <= 30) return 14 + Number(inner[1]);
+    const custom = /^CUSTOM_(\d+)$/.exec(name);
+    if (custom && Number(custom[1]) >= 1 && Number(custom[1]) <= 30) return 70 + Number(custom[1]);
+    return undefined;
+}
+
+/** Layer name for a native layer id, or the id as a string when it has no known name. */
+export function pcbLayerName(id: number): string {
+    for (const [name, value] of Object.entries(FIXED_LAYER_IDS)) if (value === id) return name;
+    if (id >= 15 && id <= 44) return `INNER_${id - 14}`;
+    if (id >= 71 && id <= 100) return `CUSTOM_${id - 70}`;
+    return String(id);
+}
+
+/** TOP, BOTTOM and INNER_1..INNER_30. */
+export function isCopperLayerId(id: number) {
+    return id === 1 || id === 2 || (id >= 15 && id <= 44);
+}

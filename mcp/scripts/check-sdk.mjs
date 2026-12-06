@@ -25,7 +25,7 @@ let saves = 0, legacyExtension = false;
 const pins = new Map();
 const scopes = new CheckpointScopes({ save: async () => { saves++; return `checkpoint-${dispatches}`; },
     pin: (id, until) => pins.set(id, until), unpin: id => pins.delete(id) });
-let documentUuid = 'test-board', dispatches = 0, creates = 0, ignored = false, instances = 1;
+let documentUuid = 'test-board', dispatches = 0, creates = 0, ignored = false, instances = 1, pendingReply = false;
 class Component {
     constructor(name) { this.name = name; }
     getState_Designator() { return this.name; }
@@ -59,6 +59,8 @@ server.on('connection', socket => {
         assert.equal(body.targetInstanceId, 'test-0');
         assert.equal(body.event, 'execute-js');
         if (ignored) return;
+        if (pendingReply) return reply({ checkpoint: 'checkpoint-pending', result: null,
+            error: { phase: 'execute', message: 'Execution timed out.' }, pending: { runId: 'pending-run' } });
         tail = tail.then(async () => {
             dispatches++;
             reply(legacyExtension ? await executeJavaScript(body.body.code, eda, async () => `checkpoint-${dispatches}`, body.body.inputs)
@@ -132,6 +134,7 @@ try {
         await writeFile(script, 'return {value:inputs.value, count: (await eda.pcb_PrimitiveComponent.getAll()).length};');
         await writeFile(input, 'legacy');
         assert.deepEqual(await session.executeJs({ file_path: script, input_files: { value: { path: input } } }), { value: 'legacy', count: 2 });
+        assert.deepEqual(await session.executeJs({ file_path: script, input_files: { value: input } }), { value: 'legacy', count: 2 }, 'a bare path string');
         assert.deepEqual(await session.executeJs({ code: 'return [inputs.__proto__, inputs.constructor, inputs.toString]',
             input_files: Object.fromEntries(['__proto__', 'constructor', 'toString'].map(key => [key, { path: input }])) }), ['legacy', 'legacy', 'legacy']);
         assert(await session.executeJs({ code: 'return new Blob(["image"], {type:"image/png"});' }) instanceof Blob);
@@ -143,9 +146,11 @@ try {
         const before = dispatches;
         for (const options of [{ code: '' }, { code: 123 }, { file_path: 'relative.js' }, { file_path: temp },
             { code: 'return inputs.x', input_files: { x: { path: bad } } },
-            { code: 'return inputs.x', input_files: { x: { path: bad, encoding: 'base64' } } }]) {
+            { code: 'return inputs.x', input_files: { x: { path: bad, encoding: 'base64' } } },
+            { code: 'return inputs.x', input_files: { x: null } }]) {
             await assert.rejects(session.executeJs(options));
         }
+        await assert.rejects(session.executeJs({ code: 'return inputs.x', input_files: { x: { path: bad, encoding: 'json' } } }), /session\.eval/);
         for (const timeoutMs of [0, -1, Infinity, NaN, 2 ** 31, '100']) await assert.rejects(open({ timeoutMs }), /timeoutMs/);
         assert.equal(dispatches, before);
         assert.equal(await session.eda.test.scalar(), 42);
@@ -180,6 +185,15 @@ try {
             await assert.rejects(Promise.resolve(short.eda.test.scalar()), /closed or disconnected/);
         } finally { ignored = false; await short.close(); }
         assert.equal((await listInstances({ url })).length, 1);
+    });
+    test('a timeout reply that leaves the script running is an unknown outcome', async () => {
+        const short = await open();
+        pendingReply = true;
+        try {
+            await assert.rejects(Promise.resolve(short.eda.test.scalar()),
+                e => e.outcomeUnknown === true && e.checkpoint === 'checkpoint-pending' && /still running/.test(e.message));
+            await assert.rejects(Promise.resolve(short.eda.test.scalar()), /closed or disconnected/);
+        } finally { pendingReply = false; await short.close(); }
     });
     test('Python uses the same broker, batches and binary codec', async () => {
         const processResult = await run(process.env.EASYEDA_COPILOT_PYTHON || (process.platform === 'win32' ? 'python' : 'python3'), [resolve(root, 'tests/sdk-python.py'), url], {

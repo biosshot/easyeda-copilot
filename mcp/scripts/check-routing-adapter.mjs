@@ -4,6 +4,7 @@ import { resolve } from 'node:path';
 
 const adapter = await import(pathToFileURL(resolve('dist/routing/easyeda-autoroute-adapter.js')).href);
 const drcAdapter = await import(pathToFileURL(resolve('dist/routing/easyeda-drc-adapter.js')).href);
+const ruleAudit = await import(pathToFileURL(resolve('dist/routing/routing-rule-audit.js')).href);
 const router = await import('eda-copilot-router');
 
 const fixture = {
@@ -831,6 +832,64 @@ assert.equal(
     1,
     'an incremental per-net edit must not duplicate the native net root',
 );
+
+// Rule audit: rule-violating routed copper is refused before application.
+{
+    const ruleValues = imported.board.rules.default;
+    const auditRules = {
+        default: ruleValues,
+        nets: [
+            { net: 'SIG_A', values: { ...ruleValues, allowedLayers: ['TOP'], minTrackWidthMm: 0.15 } },
+            { net: 'SIG', values: { ...ruleValues, minTrackWidthMm: 0.1 } },
+        ],
+    };
+    const partial = (tracks, vias = [], diagnostics = []) => ({
+        status: 'partial', operation: 'route', rules: auditRules,
+        copper: { tracks, vias, zones: [] }, diagnostics, metrics: { elapsedMs: 1 }, requiresNativeVerification: true,
+    });
+    const track = (layer, widthMm = 0.2, net = 'SIG_A') => ({ net, layer, widthMm, points: [{ x: 0, y: 0 }, { x: 1, y: 0 }] });
+
+    const forbidden = ruleAudit.auditRoutedCopper(partial([track('BOTTOM'), track('TOP')]));
+    assert.equal(forbidden.violations.length, 1);
+    assert.deepEqual(
+        [forbidden.violations[0].kind, forbidden.violations[0].net, forbidden.violations[0].layer, forbidden.violations[0].count],
+        ['forbidden_layer', 'SIG_A', 'BOTTOM', 1],
+    );
+    const message = ruleAudit.ruleViolationMessage(forbidden, '/artifacts/run-1');
+    assert.match(message, /SIG_A on BOTTOM: 1 track on a forbidden layer/);
+    assert.match(message, /\/artifacts\/run-1/);
+    assert.match(message, /apply_rule_violations: true/);
+
+    assert.deepEqual(ruleAudit.auditRoutedCopper(partial([track('TOP')])).violations, [], 'an allowed layer passes');
+    assert.deepEqual(ruleAudit.auditRoutedCopper(partial([track('BOTTOM', 0.2, 'SIG')])).violations, [],
+        'a net without allowedLayers is unrestricted');
+
+    const narrow = ruleAudit.auditRoutedCopper(partial([track('TOP', 0.1)]));
+    assert.deepEqual(narrow.violations.map(item => item.kind), ['track_width']);
+
+    const smallVia = ruleAudit.auditRoutedCopper(partial([], [{
+        net: 'SIG', at: { x: 0, y: 0 }, diameterMm: ruleValues.via.minDiameterMm - 0.1, drillMm: ruleValues.via.minDrillMm,
+        fromLayer: 'TOP', toLayer: 'BOTTOM',
+    }]));
+    assert.deepEqual(smallVia.violations.map(item => item.kind), ['via_size']);
+
+    const retained = track('BOTTOM');
+    assert.deepEqual(
+        ruleAudit.auditRoutedCopper(partial([retained]), { tracks: [retained], vias: [], zones: [] }).violations, [],
+        'copper that was already on the board is not refused',
+    );
+
+    // The router's own finding counts while matching copper is still in the result.
+    const routerFinding = {
+        code: 'KRT_TRACK_WIDTH_BELOW_HARD_MINIMUM', severity: 'error', message: 'narrow',
+        details: { samples: [{ net: 'SIG', layer: 'TOP', actualMm: 0.12, minimumMm: 0.127 }] },
+    };
+    const flagged = ruleAudit.auditRoutedCopper(partial([track('TOP', 0.12, 'SIG')], [], [routerFinding]));
+    assert.deepEqual(flagged.violations.map(item => [item.kind, item.source]), [['track_width', 'router']]);
+    assert.deepEqual(ruleAudit.auditRoutedCopper(partial([track('TOP', 0.2, 'SIG')], [], [routerFinding])).violations, [],
+        'a router finding whose copper was replaced does not block');
+    console.log('Routing rule audit refuses forbidden-layer and undersized copper: ok');
+}
 
 // Safe Spacing writes set only the cells a router rule governs.
 const spacingSourceDrc = structuredClone(nativeDrcFixture);

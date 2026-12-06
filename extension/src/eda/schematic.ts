@@ -5,6 +5,9 @@ import { getPartUuid } from '@copilot/shared/types/lcsc';
 import { searchComponentInSCH } from './search';
 import { getBBox, getPrimitiveById, normalizeWireLine, to2, withTimeout } from './utils';
 import { readPortStyles, type PinContact } from './port-styles';
+import { digestEasyedaNetlist, pinNetsOf, type ProjectNetlist } from '@copilot/shared/netlist';
+import { geometryPinNets } from './geometry-nets';
+import { wireSegments, zeroLengthWirePoint } from './schematic-scene';
 
 let lastToastTime = 0;
 const TOAST_THROTTLE_MS = 8000;
@@ -132,8 +135,12 @@ function parseAllegroNetlist(netlistText: string, allowedSignalNames?: Set<strin
 }
 
 export function signalsOnOtherPages(netlistText: string, currentPagePinRefs: ReadonlySet<string>) {
+    return signalsOffPage(parseAllegroNetlist(netlistText), currentPagePinRefs);
+}
+
+function signalsOffPage(pinToSignal: ReadonlyMap<string, string>, currentPagePinRefs: ReadonlySet<string>) {
     const signals = new Set<string>();
-    for (const [pinRef, signal] of parseAllegroNetlist(netlistText)) {
+    for (const [pinRef, signal] of pinToSignal) {
         if (!currentPagePinRefs.has(pinRef) && signal && !signal.startsWith('$') && !/^nc$/i.test(signal)) {
             signals.add(signal);
         }
@@ -141,13 +148,94 @@ export function signalsOnOtherPages(netlistText: string, currentPagePinRefs: Rea
     return [...signals];
 }
 
-export async function getOtherPageSignals() {
-    let netlistText = await eda.sch_ManufactureData.getNetlistFile(undefined, ESYS_NetlistType.ALLEGRO)
-        .then(file => file?.text()).catch(() => undefined);
-    if (!netlistText && typeof eda?.sch_Netlist?.getNetlist === 'function') {
-        netlistText = await eda.sch_Netlist.getNetlist(ESYS_NetlistType.ALLEGRO).catch(() => undefined);
+const netlistReason = (reasons: string[], label: string) => (error: unknown) => {
+    reasons.push(`${label}: ${error instanceof Error ? error.message : String(error)}`);
+    return undefined;
+};
+
+async function activeDocumentType() {
+    const type = await Promise.resolve(eda.dmt_SelectControl?.getCurrentDocumentInfo?.()).then(d => d?.documentType).catch(() => undefined);
+    return type === undefined ? 'unknown' : String(type);
+}
+
+/**
+ * The project netlist in EasyEDA's own format, digested. Each failure is pushed to `reasons`; undefined when the
+ * export gave nothing usable.
+ */
+export async function exportEasyedaNetlist(reasons: string[] = []): Promise<ProjectNetlist | undefined> {
+    const label = 'getNetlistFile(EasyEDA)';
+    const type = (typeof ESYS_NetlistType !== 'undefined' && ESYS_NetlistType.EASYEDA_PRO) || 'EasyEDA';
+    const before = reasons.length;
+    const file = await eda.sch_ManufactureData.getNetlistFile(undefined, type as ESYS_NetlistType).catch(netlistReason(reasons, label));
+    if (!file) {
+        if (reasons.length === before) reasons.push(`${label}: no file (active document type ${await activeDocumentType()})`);
+        return undefined;
     }
-    if (!netlistText) throw new Error('Failed export netlist');
+    const content = await file.text().catch(netlistReason(reasons, label));
+    if (!content) return undefined;
+    try {
+        return digestEasyedaNetlist(content);
+    } catch (error) {
+        netlistReason(reasons, `${label} parse`)(error);
+        return undefined;
+    }
+}
+
+/** Where pin nets came from: the Allegro text, or EasyEDA's own format when both Allegro exports failed. */
+export type ProjectNetlistSource =
+    | { format: 'allegro'; text: string }
+    | { format: 'easyeda'; netlist: ProjectNetlist; reasons: string[] };
+
+/**
+ * Netlist of the project: Allegro text first (getNetlistFile, then getNetlist), then EasyEDA's own format.
+ * On failure the error keeps what each native export said (e.g. getNetlist throwing "i is not iterable"),
+ * so the caller can see why, not just that it failed.
+ */
+export async function exportProjectNetlist(): Promise<ProjectNetlistSource> {
+    const reasons: string[] = [];
+    const fileLabel = 'getNetlistFile';
+    const file = await eda.sch_ManufactureData.getNetlistFile(undefined, ESYS_NetlistType.ALLEGRO).catch(netlistReason(reasons, fileLabel));
+    if (!file && !reasons.length) reasons.push(`${fileLabel}: no file (active document type ${await activeDocumentType()})`);
+    let netlistText = file ? await file.text().catch(netlistReason(reasons, fileLabel)) : undefined;
+    if (!netlistText && typeof eda?.sch_Netlist?.getNetlist === 'function') {
+        const before = reasons.length;
+        netlistText = await eda.sch_Netlist.getNetlist(ESYS_NetlistType.ALLEGRO).catch(netlistReason(reasons, 'getNetlist'));
+        if (!netlistText && reasons.length === before) reasons.push('getNetlist: empty');
+    }
+    if (netlistText) return { format: 'allegro', text: netlistText };
+    const netlist = await exportEasyedaNetlist(reasons);
+    if (netlist) return { format: 'easyeda', netlist, reasons };
+    const detail = reasons.length ? reasons.join('; ') : 'every export returned nothing';
+    throw new Error(`Failed export netlist (${detail}); get_schematic include_geometry still gives per-pin nets from wires and flags`);
+}
+
+/** Reads the project netlist on first use; later calls get the same export, a failed one included. */
+export type ProjectNetlistReader = () => Promise<ProjectNetlistSource>;
+
+/**
+ * One project netlist export for a read that covers several pages: the export is project-wide and the slowest native
+ * call these reads make, so every page shares it. A failure is kept as well, so it is not retried on every page.
+ */
+export function sharedProjectNetlist(): ProjectNetlistReader {
+    let pending: Promise<ProjectNetlistSource> | undefined;
+    return () => pending ??= exportProjectNetlist();
+}
+
+/**
+ * Pin -> net ("R1.2" -> "VCC") of a netlist. With `allowedSignalNames`, named nets outside it are dropped (auto `$`
+ * nets are kept); a pin on no net maps to ''.
+ */
+export function pinNetMap(source: ProjectNetlistSource, allowedSignalNames?: Set<string>) {
+    if (source.format === 'allegro') return parseAllegroNetlist(source.text, allowedSignalNames);
+    const pins = pinNetsOf(source.netlist);
+    if (allowedSignalNames?.size) {
+        for (const [pin, net] of pins) if (net && !allowedSignalNames.has(net) && !net.startsWith('$')) pins.delete(pin);
+    }
+    return pins;
+}
+
+export async function getOtherPageSignals() {
+    const source = await exportProjectNetlist();
 
     const currentPagePinRefs = new Set<string>();
     for (const component of await eda.sch_PrimitiveComponent.getAll()) {
@@ -158,10 +246,17 @@ export async function getOtherPageSignals() {
         if (!pins) throw new Error(`Failed to read pins of ${designator}`);
         for (const pin of pins) currentPagePinRefs.add(`${designator}.${pin.getState_PinNumber()}`);
     }
-    return signalsOnOtherPages(netlistText, currentPagePinRefs);
+    return signalsOffPage(pinNetMap(source), currentPagePinRefs);
 }
 
-export async function getSchematic(primitiveIds?: string[], options?: { disableExtractPartUuid?: boolean, extractFootprintUuid?: boolean, disableExtractPos?: boolean, includePortStyles?: boolean }) {
+export async function getSchematic(primitiveIds?: string[], options?: { disableExtractPartUuid?: boolean, extractFootprintUuid?: boolean, disableExtractPos?: boolean, includePortStyles?: boolean,
+    /** Shared export for a multi-page read (sharedProjectNetlist); without it this call exports the netlist itself. */
+    netlist?: ProjectNetlistReader,
+    /**
+     * Read-only callers only: when the netlist export fails, take pin nets from this page's wires and flags instead of
+     * failing, and add `warnings`. `prefix` names the unnamed nets (default '$geo'). Edits must not use this.
+     */
+    geometryFallback?: { prefix?: string } }): Promise<ExplainCircuit & { warnings?: string[] }> {
     const docType = await eda.dmt_SelectControl.getCurrentDocumentInfo().then(d => d?.documentType).catch(_ => undefined);
 
     if (docType !== EDMT_EditorDocumentType.SCHEMATIC_PAGE) {
@@ -176,13 +271,14 @@ export async function getSchematic(primitiveIds?: string[], options?: { disableE
     }
 
     // 1. Получаем нетлист как строку
-    let netlistText = await eda.sch_ManufactureData.getNetlistFile(undefined, ESYS_NetlistType.ALLEGRO).then(file => file?.text()).catch(e => undefined);
-    if (!netlistText && typeof eda?.sch_Netlist?.getNetlist === 'function') netlistText = await eda.sch_Netlist.getNetlist(ESYS_NetlistType.ALLEGRO).catch(e => undefined);
-
-    if (!netlistText) {
-        eda.sys_Log.add("Failed export netlis", ESYS_LogType.FATAL_ERROR);
-        throw new Error('Failed export netlist')
-    }
+    let exportError: string | undefined;
+    const netlist = await (options?.netlist ?? exportProjectNetlist)().catch(error => {
+        eda.sys_Log.add(error.message, ESYS_LogType.FATAL_ERROR);
+        if (!options?.geometryFallback) throw error;
+        exportError = error instanceof Error ? error.message : String(error);
+        return undefined;
+    });
+    if (netlist?.format === 'easyeda') eda.sys_Log.add(`netlist from the EasyEDA format (${netlist.reasons.join('; ')})`, ESYS_LogType.WARNING);
 
     const allWiresName = await eda.sch_PrimitiveWire.getAll()
         .then(wires => wires
@@ -200,8 +296,10 @@ export async function getSchematic(primitiveIds?: string[], options?: { disableE
         .catch(() => []);
     const currentPageSignalNames = new Set([...allWiresName, ...allShortSymbolNames]);
 
-    const pinToSignal = parseAllegroNetlist(netlistText, currentPageSignalNames);
-    eda.sys_Log.add('netlist ' + JSON.stringify(Object.fromEntries(pinToSignal.entries())));
+    const pinToSignal = netlist ? pinNetMap(netlist, currentPageSignalNames) : new Map<string, string>();
+    if (netlist) eda.sys_Log.add(`netlist: ${pinToSignal.size} pin net(s) for this page`);
+    /** Pins whose net comes from geometry, filled in after every pin is read. */
+    const geometryPins: { ref: string; x: number; y: number; pin: { signal_name?: string } }[] = [];
 
     if (!primitiveIds) {
         primitiveIds = await eda.sch_SelectControl.getAllSelectedPrimitives_PrimitiveId();
@@ -273,11 +371,16 @@ export async function getSchematic(primitiveIds?: string[], options?: { disableE
                 const signalName = pinToSignal.get(pinRef) || '';
                 // eda.sys_Log.add(`[getSchematic]   Pin: ${pinRef}, Name: ${pinName}, Signal: ${signalName}`);
 
-                pins.push({
+                const entry = {
                     pin_number: pinNumber,
                     name: pinName,
                     signal_name: signalName,
-                });
+                };
+                pins.push(entry);
+                if (!netlist) {
+                    try { geometryPins.push({ ref: pinRef, x: p.getState_X(), y: p.getState_Y(), pin: entry }); }
+                    catch { /* A pin without a position stays on no net. */ }
+                }
                 if (options?.includePortStyles && signalName) {
                     try {
                         pinContacts.push({
@@ -311,6 +414,8 @@ export async function getSchematic(primitiveIds?: string[], options?: { disableE
 
         componentsMap.set(designator, component_);
     }
+
+    const warnings = netlist ? [] : await applyGeometryNets(geometryPins, options?.geometryFallback?.prefix ?? '$geo', exportError!);
 
     // const componentsPromises = componentsMap.values().map((component): Promise<ExplainCircuit['components'][0]> => new Promise(async (resolve) => {
     //     let device: ILIB_DeviceSearchItem | null = null;
@@ -408,9 +513,41 @@ export async function getSchematic(primitiveIds?: string[], options?: { disableE
         }
     }
 
-    const explainCircuit: ExplainCircuit = { components };
+    const explainCircuit: ExplainCircuit & { warnings?: string[] } = { components, ...(warnings.length ? { warnings } : {}) };
 
     return explainCircuit;
+}
+
+/** Fill pin nets from this page's wires and flags; returns the warnings that say so. */
+async function applyGeometryNets(pins: { ref: string; x: number; y: number; pin: { signal_name?: string } }[], prefix: string, exportError: string) {
+    const wires = await eda.sch_PrimitiveWire.getAll().catch(() => []);
+    const symbols: { net: string; x: number; y: number }[] = [];
+    for (const component of await eda.sch_PrimitiveComponent.getAll().catch(() => [])) {
+        const type = component.getState_ComponentType();
+        if (type !== ESCH_PrimitiveComponentType.NET_FLAG && type !== ESCH_PrimitiveComponentType.NET_PORT) continue;
+        const net = String(component.getState_Net() || component.getState_OtherProperty()?.['Global Net Name'] || '');
+        if (!net.trim()) continue;
+        symbols.push({ net, x: component.getState_X(), y: component.getState_Y() });
+        const own = await eda.sch_PrimitiveComponent.getAllPinsByPrimitiveId(component.getState_PrimitiveId()).catch(() => undefined);
+        for (const pin of own ?? []) symbols.push({ net, x: pin.getState_X(), y: pin.getState_Y() });
+    }
+    const geometryWires = wires.flatMap(wire => {
+        let line: unknown;
+        try { line = wire.getState_Line(); } catch { line = undefined; }
+        const net = wire.getState_Net() || undefined;
+        const segments = wireSegments(line);
+        if (segments.length) return segments.map(points => ({ points, net }));
+        // wireSegments drops zero-length segments; such a wire is the one vertex that joins a flag to its pin.
+        const dot = zeroLengthWirePoint(line);
+        return dot ? [{ points: [dot], net }] : [];
+    });
+    const geometry = geometryPinNets({ pins, wires: geometryWires, symbols }, prefix);
+    for (const pin of pins) pin.pin.signal_name = geometry.pins.get(pin.ref) ?? '';
+    return [
+        `netlist export failed (${exportError}); pin nets come from this page's wires, flags and ports, `
+            + `unnamed nets are ${prefix}<n>, and other pages join by name only`,
+        ...geometry.warnings,
+    ];
 }
 
 export async function getAsmCircuit(primitiveIds?: string[]): Promise<CircuitAssembly> {

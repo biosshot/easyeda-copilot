@@ -42,6 +42,8 @@ Object.assign(globalThis, {
         pcb_Layer: { getTheNumberOfCopperLayers: async () => 2 },
         pcb_Document: { startCalculatingRatline: async () => true },
         ...Object.fromEntries(Object.keys(fixtures).map(name => [name, primitiveApi(name)])),
+        // The via cleanup reads component IDs to keep footprint vias; this board has none.
+        pcb_PrimitiveComponent: { getAllPrimitiveId: async () => [] },
     },
 });
 

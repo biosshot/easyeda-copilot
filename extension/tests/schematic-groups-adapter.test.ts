@@ -25,6 +25,7 @@ function load(relative: string, imports: Record<string, unknown>, globals: Recor
 function editor(options: { version?: number; changePage?: boolean; failWires?: boolean; missingPin?: boolean; duplicate?: boolean; staleOnce?: boolean; subPartName?: string; failPins?: boolean; failNetlist?: boolean; conflicting?: boolean; badWire?: boolean; properties?: Record<string, Record<string, unknown> | 'throw'> } = {}) {
     let pageReads = 0, netReads = 0, wireReads = 0;
     const calls: string[] = [];
+    const sharedNetlist: boolean[] = [];
     const raw = (id: string, designator: string, x: number, kind = 'component') => ({
         getState_PrimitiveId: () => id, getState_Designator: () => designator,
         getState_ComponentType: () => kind, getState_SubPartName: () => id === 'r' ? options.subPartName ?? '' : '',
@@ -69,6 +70,7 @@ function editor(options: { version?: number; changePage?: boolean; failWires?: b
         './schematic': {
             getSchematic: async (ids: string[], settings: unknown) => {
                 netReads++;
+                sharedNetlist.push(typeof (settings as { netlist?: unknown }).netlist === 'function');
                 if (options.failNetlist) throw new Error("netlist read failed");
                 assert.equal(JSON.stringify(ids), '["r","c"]');
                 assert.equal(JSON.stringify(settings), '{"disableExtractPartUuid":true,"disableExtractPos":true}');
@@ -82,7 +84,7 @@ function editor(options: { version?: number; changePage?: boolean; failWires?: b
         },
         './utils': { normalizeWireLine: (line: number[]) => [line], normWireY: (y: number) => options.version === 2 ? -y : y },
     }, { eda: api, EDMT_EditorDocumentType: { SCHEMATIC_PAGE: 'sheet' }, ESCH_PrimitiveComponentType: { COMPONENT: 'component' } });
-    return { api, run: module.getSchematicGroups, calls, counts: () => ({ netReads, wireReads }) };
+    return { api, run: module.getSchematicGroups, calls, sharedNetlist, counts: () => ({ netReads, wireReads }) };
 }
 
 const expected = { maybe_blocks: ['C1 R1'], wires: [{ net: '3V3', pins: 'C1.1 R1.1' }] };
@@ -134,6 +136,10 @@ test('live adapter takes a fresh snapshot once after inconsistent resolved nets'
     const e = editor({ staleOnce: true });
     assert.equal(JSON.stringify(await e.run()), JSON.stringify(expected));
     assert.deepEqual(e.counts(), { netReads: 2, wireReads: 2 });
+    // In a multi-page read the first snapshot uses the shared export; the retry exports again.
+    const shared = editor({ staleOnce: true });
+    assert.equal(JSON.stringify(await shared.run(undefined, { netlist: async () => ({}) })), JSON.stringify(expected));
+    assert.deepEqual(shared.sharedNetlist, [true, false]);
 });
 
 test('MCP registration is read-only, forwards the full-schematic flag and returns only compact JSON', async () => {
@@ -153,7 +159,8 @@ test('MCP registration is read-only, forwards the full-schematic flag and return
                 return { content: [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value) }] };
             }
         },
-        './handler': { toolHandler: (_bridge: unknown, callback: unknown) => callback },
+        './handler': { documentToolHandler: (_bridge: unknown, callback: unknown) => callback },
+        '../operations/document-target': { documentUuidInput: () => ({ optional: 'document_uuid' }) },
     });
     let handler: ((input: { get_full_schematic_groups: boolean }) => Promise<any>) | undefined;
     let registrations = 0;
@@ -162,7 +169,7 @@ test('MCP registration is read-only, forwards the full-schematic flag and return
         registerTool: (name: string, config: any, callback: typeof handler) => {
             registrations++;
             assert.equal(name, 'get_schematic_groups');
-            assert.equal(JSON.stringify(config.inputSchema), '{"get_full_schematic_groups":{"default":false}}');
+            assert.equal(JSON.stringify(config.inputSchema), '{"get_full_schematic_groups":{"default":false},"document_uuid":{"optional":"document_uuid"}}');
             assert.equal(config.annotations.readOnlyHint, true);
             handler = callback;
         }
@@ -188,7 +195,7 @@ test('entry points register and dispatch the new tool without embedding analysis
     const cliEntry = readFileSync(resolve(__dirname, '../../mcp/src/cli.ts'), 'utf8');
     const server = readFileSync(resolve(__dirname, '../../mcp/src/server.ts'), 'utf8');
     assert.match(client, /body\.get_full_schematic_groups === true/);
-    assert.match(client, /mergeSchematicGroups\(await readAllSchematicPages\(\(\) => getSchematicGroups\(\)\)\)/);
+    assert.match(client, /mergeSchematicGroups\(await readAllSchematicPages\(netlist => getSchematicGroups\(undefined, \{ netlist \}\)\)\)/);
     assert.match(stdioEntry, /createServer\(bridge\)/);
     assert.match(cliEntry, /createServer\(bridge\)/);
     assert.match(server, /registerSchematicGroupTools\(server, bridge\);/);

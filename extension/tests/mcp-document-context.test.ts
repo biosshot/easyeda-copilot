@@ -24,6 +24,7 @@ test('classifies MCP commands by required editor document', () => {
     assert.equal(requiredMcpDocumentContext('assemble-board', {}), 'pcb');
     assert.equal(requiredMcpDocumentContext('apply-routing-result', {}), 'pcb');
     assert.equal(requiredMcpDocumentContext('assemble-circuit', {}), 'schematic');
+    assert.equal(requiredMcpDocumentContext('check-schematic-drc', {}), 'schematic-or-linked-pcb');
     assert.equal(requiredMcpDocumentContext('get-schematic-groups', {}), 'schematic');
     assert.equal(requiredMcpDocumentContext('get-schematic-groups', { get_full_schematic_groups: true }), 'schematic-or-linked-pcb');
     assert.equal(requiredMcpDocumentContext('get-current-project-info', {}), undefined);

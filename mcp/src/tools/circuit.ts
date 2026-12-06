@@ -6,13 +6,22 @@ import { componentSearch, libraryList, searchReusedBlock } from "eda-copilot-bac
 import type { Component } from "eda-copilot-backend/components";
 import { extractCircuit } from "eda-copilot-backend/schematic";
 import { SKILL_DOC_PATH } from "../utils/dirs";
-import { readFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { CircuitAssembly, CircuitMod, CircuitModStruct, ExplainCircuit } from "@copilot/shared/types/circuit";
-import { managedMutationHandler, toolHandler } from './handler';
+import { documentToolHandler, managedMutationHandler, toolHandler } from './handler';
+import { documentUuidInput } from '../operations/document-target';
 import { isMissingPartUuid, PartUuidStruct } from '@copilot/shared/types/lcsc';
 import { createComponentPreview, needsSymbolPreview } from '../utils/component-preview';
 import { readOtherPageSignals } from '../utils/other-page-signals';
 import { getEdaApiOptions } from '../utils/eda-api-options';
+import { schematicRequest } from '../utils/schematic-request';
+import { withLcscCodeFallback, type LcscDevice } from '../utils/lcsc-code-search';
+import type { SchematicScene } from '@copilot/shared/types/schematic-scene';
+import type { ProjectNetlist } from '@copilot/shared/netlist';
+import { diffNetlists, readNetlistDigest } from '../utils/netlist-diff';
+import { TEMP_DIR } from '../utils/dirs';
+import { join } from 'node:path';
+import { randomUUID } from 'node:crypto';
 
 type SchematicBlocks = Record<string, string[]>;
 
@@ -92,7 +101,7 @@ export function registerCircuitTools(server: McpServer, bridge: Bridge) {
         'component_search',
         {
             title: 'Search EasyEDA Component',
-            description: 'Search EasyEDA devices. library_uuid defaults to lcsc; use library_list to discover aliases. Search results include a ready-to-use part_uuid. Components with any ambiguous pin name may have preview_recommended and a local preview_image_path. Skip preview for one-pin parts, ordinary two-pin resistors, simple inductors and fuses, and parts with clear pin names. Capacitors are not exempt. Inspect only the selected uncertain candidate; do not review every result or repeat a completed review. Rendering failures leave the component in the result with preview_error.',
+            description: 'Search EasyEDA devices. library_uuid defaults to lcsc; use library_list to discover aliases. Search results include a ready-to-use part_uuid. An LCSC number ("C25744") the keyword search misses is resolved through EasyEDA (match: lcsc_code). Components with any ambiguous pin name may have preview_recommended and a local preview_image_path. Skip preview for one-pin parts, ordinary two-pin resistors, simple inductors and fuses, and parts with clear pin names. Capacitors are not exempt. Inspect only the selected uncertain candidate; do not review every result or repeat a completed review. Rendering failures leave the component in the result with preview_error.',
             annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
             inputSchema: z.object({
                 part_uuid: PartUuidStruct().nullable().optional(),
@@ -107,7 +116,10 @@ export function registerCircuitTools(server: McpServer, bridge: Bridge) {
             }
 
             const apiOptions = await getEdaApiOptions(bridge);
-            const result = await componentSearch({ part_uuid, MPN, library_uuid }, apiOptions);
+            const result = await withLcscCodeFallback(MPN, await componentSearch({ part_uuid, MPN, library_uuid }, apiOptions), {
+                search: input => componentSearch(input, apiOptions),
+                lookup: async code => await bridge.requestEasyEda('lcsc-device', { lcsc: code }) as LcscDevice | null,
+            });
             const annotate = async (component: Component) => {
                 const preview_recommended = needsSymbolPreview(component);
                 if (!preview_recommended) return component;
@@ -177,6 +189,7 @@ export function registerCircuitTools(server: McpServer, bridge: Bridge) {
             inputSchema: CircuitModStruct().extend({
                 file_path: z.string().min(1).optional()
                     .describe('Path to a UTF-8 JSON file containing CircuitMod. Provide either file_path or inline circuit fields.'),
+                document_uuid: documentUuidInput('schematic page'),
             }),
         },
         managedMutationHandler(bridge, 'extract_circuit_on_current_page', async ({ file_path, ...inlineCircuit }) => {
@@ -214,7 +227,7 @@ export function registerCircuitTools(server: McpServer, bridge: Bridge) {
                 checkpointId: (assembled as { checkpointId?: string }).checkpointId,
                 ...(sheetSpace ? { sheetSpace } : {}),
             });
-        }),
+        }, { addressable: true }),
     );
 
     server.registerTool(
@@ -232,6 +245,7 @@ export function registerCircuitTools(server: McpServer, bridge: Bridge) {
                     .describe('Draw Copilot-managed boxes and labels around functional blocks.'),
                 auto_resize_page: z.boolean().default(true)
                     .describe('Shrink or grow the schematic drawing sheet to the smallest standard format that fits the layout inside its frame and title block.'),
+                document_uuid: documentUuidInput('schematic page'),
             }),
         },
         managedMutationHandler(bridge, 'beautify_schematic_on_current_page', async ({ blocks, draw_block_box, auto_resize_page }) => {
@@ -319,23 +333,76 @@ export function registerCircuitTools(server: McpServer, bridge: Bridge) {
                 checkpointId,
                 ...(sheetSpace ? { sheetSpace } : {}),
             });
-        }),
+        }, { addressable: true }),
     );
 
     server.registerTool(
         'get_schematic',
         {
             title: 'Get Schematic',
-            description: 'Get the current EasyEDA schematic page, or all pages with get_full_schematic. Responses over 8 KiB are saved to a file.',
+            description: 'Get the current EasyEDA schematic page, or all pages with get_full_schematic. '
+                + 'Set include_geometry to get the current page as a SchematicScene v1 instead: parts with boxes and pin coordinates, '
+                + 'wire polylines, net flags/ports/labels, text boxes and the sheet frame, so layout can be checked without a render. '
+                + 'Set netlist to get the whole project netlist from one EasyEDA export (parts with value, supplier part, footprint, '
+                + 'device, unique id and pin -> net; null is a pin on no net); add save to keep it in a file and compare_to '
+                + '(a saved file) to get a before/after connectivity diff instead. Works with a schematic page or its linked PCB active. '
+                + 'If the project netlist export fails, the page summary takes pin nets from wires, flags and ports instead ($geo<n> for unnamed nets) and says so in warnings. '
+                + 'Set document_uuid (or pin_document) to read a page other than the active tab. Responses over 8 KiB are saved to a file.',
             annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
             inputSchema: z.object({
                 get_full_schematic: z.boolean().default(false)
-                    .describe('Get Full Schematic: retrieve the schematic from all pages.'),
+                    .describe('Get Full Schematic: retrieve the schematic from all pages. Not combinable with include_geometry.'),
+                include_geometry: z.boolean().default(false)
+                    .describe('Return the current page geometry (SchematicScene v1, API units, Y up) instead of the netlist summary.'),
+                region: z.object({ x0: z.number(), y0: z.number(), x1: z.number(), y1: z.number() }).optional()
+                    .describe('With include_geometry: keep only objects whose box intersects this rectangle.'),
+                netlist: z.boolean().default(false)
+                    .describe('Return the project netlist digest (all pages) instead of the page summary. Not combinable with include_geometry or get_full_schematic.'),
+                save: z.boolean().optional()
+                    .describe('With netlist: write the digest to a JSON file and return its path as saved_to (with part and pin counts instead of the digest), for a later compare_to.'),
+                compare_to: z.string().min(1).optional()
+                    .describe('With netlist: path of a saved digest (or a saved netlist response). Returns the diff from it to now instead of the digest.'),
+                allow_pins: z.array(z.string().min(3)).optional()
+                    .describe('With compare_to: pins ("R1.2") whose changes are expected; they are listed under allowed.'),
+                allow_parts: z.array(z.string().min(1)).optional()
+                    .describe('With compare_to: designators whose changes (added, removed, properties, pins) are expected.'),
+                document_uuid: documentUuidInput('schematic page (any page of the schematic with get_full_schematic)'),
             }),
         },
-        toolHandler(bridge, async ({ get_full_schematic }) => {
-            const result = await bridge.requestEasyEda(get_full_schematic
-                ? 'get-multi-page-schematic' : 'get-schematic') as ExplainCircuit;
+        documentToolHandler(bridge, async (args) => {
+            const request = schematicRequest(args);
+            if (request.kind === 'scene') {
+                return textResult(await bridge.requestEasyEda(request.event, request.body) as SchematicScene);
+            }
+            if (request.kind === 'project-netlist') {
+                // Read the earlier digest first: a bad path fails before EasyEDA is asked anything.
+                const before = args.compare_to === undefined ? undefined
+                    : readNetlistDigest(JSON.parse(await readFile(args.compare_to, 'utf8')) as unknown, args.compare_to);
+                const netlist = readNetlistDigest(await bridge.requestEasyEda(request.event) as ProjectNetlist, 'EasyEDA netlist');
+                let saved_to: string | undefined;
+                if (args.save) {
+                    const directory = join(TEMP_DIR, 'netlists');
+                    saved_to = join(directory, `${randomUUID()}.json`);
+                    await mkdir(directory, { recursive: true });
+                    await writeFile(saved_to, JSON.stringify(netlist), { flag: 'wx' });
+                }
+                // A whole-project digest is over the 8 KiB inline budget, and a spilled response would hide saved_to
+                // inside its file: with save, answer with the path and counts only; the digest is in that file.
+                if (!before && saved_to) {
+                    const parts = Object.values(netlist.parts);
+                    return textResult({
+                        saved_to, parts: parts.length, pins: parts.reduce((sum, part) => sum + Object.keys(part.pins).length, 0),
+                        ...(netlist.warnings?.length ? { warnings: netlist.warnings } : {}),
+                    });
+                }
+                if (!before) return textResult({ netlist });
+                return textResult({
+                    ...(saved_to ? { saved_to } : {}),
+                    diff: diffNetlists(before, netlist, { allow_pins: args.allow_pins, allow_parts: args.allow_parts }),
+                    ...(netlist.warnings?.length ? { warnings: netlist.warnings } : {}),
+                });
+            }
+            const result = await bridge.requestEasyEda(request.event, request.body) as ExplainCircuit;
             const schematic = { ...result, components: result.components.map(c => ({ ...c, pos: undefined, })) };
 
             return textResult(schematic);

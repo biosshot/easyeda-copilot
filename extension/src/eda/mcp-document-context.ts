@@ -3,6 +3,7 @@ export type McpDocumentContext = 'pcb' | 'schematic' | 'schematic-or-linked-pcb'
 const PCB_EVENTS = new Set([
     'get-pcb',
     'get-pcb-raw',
+    'get-pcb-geometry',
     'preview-pcb',
     'get-pcb-existing-placement',
     'get-pcb-stack-layers',
@@ -14,18 +15,23 @@ const PCB_EVENTS = new Set([
     'inspect-component',
     'import-pcb-changes',
     'assemble-board',
+    'edit-pcb',
 ]);
 
 const SCHEMATIC_EVENTS = new Set([
     'get-schematic',
+    'get-schematic-scene',
     'get-other-page-signals',
     'assemble-circuit',
     'beautify-current-page',
+    'edit-schematic',
 ]);
 
 const SCHEMATIC_OR_LINKED_PCB_EVENTS = new Set([
     'annotate-designators',
     'get-multi-page-schematic',
+    'get-project-netlist',
+    'check-schematic-drc',
 ]);
 
 export function requiredMcpDocumentContext(event: string, body: Record<string, unknown>): McpDocumentContext | undefined {

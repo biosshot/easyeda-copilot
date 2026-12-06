@@ -5,7 +5,11 @@ import { join } from 'node:path';
 import { runInNewContext } from 'node:vm';
 import { buildSync } from 'esbuild';
 import { CheckpointScopes } from '../src/eda/checkpoint-scopes';
+import { executeJsRuns } from '../src/eda/execute-js-runs';
+import { EXECUTE_JS_REPLY_MARGIN_MS } from '@copilot/shared/types/execute-js';
 import { withTimeout } from '../src/timeout';
+import { withMcpTargetDocument } from '../src/eda/mcp-target-document';
+import { shortDelay } from '../src/eda/editor-timers';
 
 const src = join(__dirname, '../src');
 const extensionVersion = JSON.parse(readFileSync(join(__dirname, '../extension.json'), 'utf8')).version;
@@ -47,10 +51,13 @@ function fixture(
         },
         require(id: string) {
             if (id === './eda/checkpoint-scopes') return { CheckpointScopes };
+            if (id === './eda/execute-js-runs') return { executeJsRuns };
             if (id === './eda/checkpointer') return { checkpointer: { save } };
             if (id === './eda/pcb-assemble') return { assembleBoard };
             if (id === './eda/utils') return { withTimeout };
             if (id === './eda/mcp-document-context') return { assertMcpDocumentContext: async () => {} };
+            if (id === './eda/mcp-target-document') return { withMcpTargetDocument };
+            if (id === './eda/editor-timers') return { shortDelay };
             return {};
         },
     });
@@ -144,6 +151,83 @@ test('actual MCP handler releases its queue and suppresses the late success repl
     assert.equal(f.replies.length, 2);
 });
 
+test('execute-js timeout reply beats the queue deadline and carries phase, logs and a pending run', async () => {
+    const f = fixture(async () => 'checkpoint');
+    await f.enqueue('js', Date.now() + EXECUTE_JS_REPLY_MARGIN_MS + 60, 'execute-js', {
+        code: 'console.log("waiting"); await new Promise(() => {});', runId: 'queue-run',
+    });
+    assert.equal(f.replies.length, 1);
+    assert.equal(f.replies[0].ok, true, 'structured reply, not the queue watchdog error');
+    const reply = f.replies[0].result;
+    assert.equal(reply.checkpoint, 'checkpoint');
+    assert.equal(reply.error.phase, 'execute');
+    assert.match(reply.error.message, /timed out/);
+    assert.equal(reply.logs.some((entry: { text: string }) => entry.text === 'waiting'), true);
+    assert.deepEqual(reply.pending, { runId: 'queue-run' });
+    await f.enqueue('status', Date.now() + 1000, 'execute-js-status', { runId: 'queue-run' });
+    assert.equal(f.replies[1].ok, true);
+    assert.equal(f.replies[1].result.status, 'running');
+});
+
+test('execute-js-status is answered while another command holds the queue', async () => {
+    let release!: (value: string) => void;
+    let started = false;
+    const f = fixture(() => { started = true; return new Promise(resolve => { release = resolve; }); });
+    executeJsRuns.late('status-bypass-run', Date.now(), new Promise(() => {}));
+    const blocking = f.enqueue('blocking', Date.now() + 5000);
+    for (let i = 0; i < 20 && !started; i++) await new Promise(resolve => setImmediate(resolve));
+    assert.equal(started, true, 'the blocking command is running');
+    await f.receive({ event: 'execute-js-status', body: JSON.stringify({ id: 'status', runId: 'status-bypass-run' }) });
+    assert.equal(f.replies.length, 1, 'status reply arrives before the blocking command finishes');
+    assert.equal(f.replies[0].id, 'status');
+    assert.equal(f.replies[0].ok, true);
+    assert.equal(f.replies[0].result.status, 'running');
+    assert.equal(f.events[0].event, 'execute-js-status:result');
+    release('checkpoint');
+    await blocking;
+});
+
+test('a background execute-js frees the queue at once; execute-js-cancel bypasses the queue', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const f = fixture(async () => 'checkpoint', undefined, undefined, AbortController, { wait: () => gate, value: 5 });
+    await f.enqueue('bg', Date.now() + 5000, 'execute-js', {
+        code: 'await eda.sys_Environment.wait(); return eda.sys_Environment.value;', runId: 'queue-bg-run', detach: true,
+    });
+    assert.equal(f.replies.length, 1);
+    assert.equal(f.replies[0].ok, true);
+    assert.equal(f.replies[0].result.error, undefined);
+    assert.equal(f.replies[0].result.detached, true);
+    assert.deepEqual(f.replies[0].result.pending, { runId: 'queue-bg-run' });
+    await f.enqueue('next', Date.now() + 1000);
+    assert.equal(f.replies[1].id, 'next', 'the next command runs while the script waits');
+    assert.equal(executeJsRuns.status('queue-bg-run').status, 'running');
+    await f.receive({ event: 'execute-js-cancel', body: JSON.stringify({ id: 'cancel', runId: 'queue-bg-run' }) });
+    assert.equal(f.events.at(-1).event, 'execute-js-cancel:result');
+    assert.deepEqual(f.replies.at(-1).result, { status: 'cancel_requested', runId: 'queue-bg-run' });
+    release();
+    await new Promise(resolve => setImmediate(resolve));
+    const status = executeJsRuns.status('queue-bg-run');
+    assert.equal(status.status, 'settled');
+    assert.equal(status.status === 'settled' && status.result.error?.revoked, true);
+});
+
+test('execute-js-status reports a run that has not replied yet as running, not unknown', async () => {
+    let release!: (value: string) => void;
+    let saving = false;
+    const f = fixture(() => { saving = true; return new Promise(resolve => { release = resolve; }); });
+    const run = f.enqueue('active-js', Date.now() + 5000, 'execute-js', { code: 'return 1;', runId: 'status-active-run' });
+    for (let i = 0; i < 20 && !saving; i++) await new Promise(resolve => setImmediate(resolve));
+    assert.equal(saving, true, 'execute-js is saving its checkpoint');
+    await f.receive({ event: 'execute-js-status', body: JSON.stringify({ id: 'status', runId: 'status-active-run' }) });
+    assert.equal(f.replies.length, 1);
+    assert.equal(f.replies[0].id, 'status');
+    assert.equal(f.replies[0].result.status, 'running');
+    release('checkpoint');
+    await run;
+    assert.equal(executeJsRuns.status('status-active-run').status, 'replied');
+});
+
 test('a command that times out while checkpointing cannot start a late board mutation', async () => {
     let complete!: (value: string) => void;
     let mutations = 0;
@@ -207,4 +291,34 @@ test('cancel during checkpoint prevents a late mutation and suppresses late succ
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(mutations, 0);
     assert.equal(f.replies.some(reply => reply.ok), false);
+});
+
+test('a targeted command switches and restores inside its own queue slot', async () => {
+    const outer = globalThis as typeof globalThis & { eda?: unknown; EDMT_EditorDocumentType?: unknown };
+    const previous = { eda: outer.eda, types: outer.EDMT_EditorDocumentType };
+    let current = 'page-A';
+    const log: string[] = [];
+    outer.EDMT_EditorDocumentType = { SCHEMATIC_PAGE: 1, PCB: 3 };
+    outer.eda = {
+        dmt_SelectControl: { getCurrentDocumentInfo: async () => ({ uuid: current, tabId: `tab-${current}`, documentType: 1 }) },
+        dmt_EditorControl: {
+            openDocument: async (uuid: string) => { log.push(`open:${uuid}`); current = uuid; return `tab-${uuid}`; },
+            activateDocument: async (tabId: string) => { log.push(`activate:${tabId}`); current = tabId.slice(4); return true; },
+        },
+        sys_Log: { add() {} },
+    };
+    try {
+        const f = fixture(async () => { log.push(`save:${current}`); return `checkpoint-${current}`; });
+        await Promise.all([
+            f.enqueue('targeted', Date.now() + 5000, 'checkpoint-save', { __easyedaCopilotTargetDocumentUuid: 'page-B' }),
+            f.enqueue('active', Date.now() + 5000),
+        ]);
+        assert.deepEqual(log, ['open:page-B', 'save:page-B', 'activate:tab-page-A', 'save:page-A']);
+        assert.deepEqual(f.replies.map(reply => [reply.id, reply.result?.checkpointId]), [
+            ['targeted', 'checkpoint-page-B'], ['active', 'checkpoint-page-A'],
+        ]);
+    } finally {
+        outer.eda = previous.eda;
+        outer.EDMT_EditorDocumentType = previous.types;
+    }
 });

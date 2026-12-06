@@ -18,6 +18,7 @@ export default defineConfig({
         'src/routing/routing-operation.ts',
         'src/routing/easyeda-autoroute-adapter.ts',
         'src/routing/easyeda-drc-adapter.ts',
+        'src/routing/routing-rule-audit.ts',
         'src/tools/projects.ts',
         'src/tools/docs.ts',
         'src/tools/execute-js.ts',

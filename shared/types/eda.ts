@@ -20,6 +20,10 @@ declare global {
         getLibraryUuidList?: (libraryUuid?: string) => Promise<string[]>,
         checkpointer?: {
             restore: (id?: string, allAgree?: boolean) => Promise<boolean>;
+            /** Automatic rollback by explicit ID; refuses when the page changed outside `scope`. */
+            rollback?: (id: string, scope: import('../rollback').RollbackScope, options?: { signal?: AbortSignal; baselineChanged?: boolean })
+                => Promise<import('../rollback').RollbackOutcome>;
+            matchesCurrentPage?: (id: string) => Promise<boolean>;
             save: (minor: boolean, name?: string) => Promise<string | null>;
             list: (options?: { limit?: number; offset?: number }) => Promise<{
                 name: string;

@@ -53,5 +53,6 @@ for (const name of [42, 'x'.repeat(201)]) {
 }
 await call('restore_checkpoint_for_current_page', { id: 'saved-id' });
 assert.deepEqual(requests.pop(), { event: 'checkpoint-restore', body: { checkpointId: 'saved-id' } });
+await assert.rejects(call('restore_checkpoint_for_current_page', { checkpoint_id: 'saved-id' }), 'an unknown key is refused, not dropped');
 assert.equal(requests.length, 0);
 console.log('Checkpoint tool compatibility, parameter forwarding and validation passed.');

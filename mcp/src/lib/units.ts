@@ -1,5 +1,5 @@
 /** Observations, not a guarantee about future EasyEDA versions. Verify against known geometry. */
-export const OBSERVED_PCB_UNITS = Object.freeze({ primitiveMmPerUnit: 0.0254, pouredMmPerUnit: 0.254 });
+export const OBSERVED_PCB_UNITS = Object.freeze({ primitiveMmPerUnit: 0.0254, pouredMmPerUnit: 0.254, componentPinHoleMmPerUnit: 0.254, drcPosMmPerUnit: 0.254 });
 function finite(value: number, name: string): number {
     if (typeof value !== 'number' || !Number.isFinite(value)) throw new TypeError(`${name} must be a finite number`);
     return value;

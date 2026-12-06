@@ -24,7 +24,8 @@ export function registerOperationTools(server: McpServer, bridge: Bridge) {
         'wait_operation',
         {
             title: 'Wait Operation',
-            description: 'Wait for a running mutation, PCB layout, PCB router DSL, or PCB analysis operation. Running router responses include up to 10 recent log lines and their update time when available.',
+            description: 'Wait for a running mutation, PCB layout, PCB router DSL, or PCB analysis operation. Running router responses include up to 10 recent log lines and their update time when available. '
+                + 'Also waits for an execute_js that timed out while its script kept running, or one started with background: true (still_running): it polls EasyEDA until the script finishes or wait_ms ends; awaiting_late_result: true means it had not finished yet.',
             annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
             inputSchema: z.object({
                 operation_id: operationId,
@@ -33,7 +34,7 @@ export function registerOperationTools(server: McpServer, bridge: Bridge) {
             }),
         },
         toolHandler(bridge, async ({ operation_id, wait_ms }) => operationToolResult(
-            await operationManager.wait(operation_id, wait_ms),
+            await operationManager.wait(operation_id, wait_ms, { awaitLateResult: true }),
         )),
     );
 
@@ -41,7 +42,7 @@ export function registerOperationTools(server: McpServer, bridge: Bridge) {
         'cancel_operation',
         {
             title: 'Cancel Operation',
-            description: 'Request cooperative cancellation of a running operation. Cancellation is not rollback.',
+            description: 'Request cooperative cancellation of a running operation. For an execute_js started with background: true it revokes the script\'s eda, so its next eda call fails; native calls already started still finish, and wait_operation then returns the outcome. Cancellation is not rollback.',
             annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
             inputSchema: z.object({ operation_id: operationId }),
         },

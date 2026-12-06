@@ -1,5 +1,9 @@
 import { assembleCircuit, deleteCopilotBlockBoxes } from './eda/assemble';
 import { annotateDesignators } from './eda/annotate-designators';
+import { editSchematic } from './eda/edit-schematic';
+import { editPcb } from './eda/edit-pcb';
+import { getPcbGeometry } from './eda/pcb-geometry';
+import type { PcbGeometryRequest } from '@copilot/shared/types/pcb/geometry';
 import {
     applyRoutingCopper,
     assembleBoard,
@@ -7,8 +11,15 @@ import {
 } from './eda/pcb-assemble';
 import { checkpointer } from './eda/checkpointer';
 import { CheckpointScopes } from './eda/checkpoint-scopes';
+import { isRollbackRefused, rollbackError } from './eda/rollback-guard';
+import { beautifyRollbackScope, PCB_ROUTING_ROLLBACK_SCOPE } from './eda/rollback-scopes';
+import type { RollbackOutcome, RollbackScope } from '@copilot/shared/rollback';
 const checkpointScopes = new CheckpointScopes(checkpointer);
-import { checkPcbDrc } from './eda/drc';
+import { checkPcbDrcCommand, drcRuns, drcWaitMs, routingDrc } from './eda/drc-runs';
+import { checkSchematicDrc } from './eda/schematic-drc';
+import { getPcbStackLayers } from './eda/pcb-stack-layers';
+import { runRoutingTransaction } from './eda/routing-transaction';
+import { exportRoutingInput as exportRoutingInputFile, hasBoardOutline } from './eda/routing-input';
 import { previewPcb } from './eda/pcb-preview';
 import type { PreviewPcbInput } from '@copilot/shared/types/pcb/preview';
 import {
@@ -19,16 +30,23 @@ import {
     inspectComponent,
     inspectNet,
 } from './eda/pcb';
-import { getOtherPageSignals, getSchematic } from './eda/schematic';
+import { getOtherPageSignals, getSchematic, sharedProjectNetlist, type ProjectNetlistReader } from './eda/schematic';
+import { lcscDevice } from './eda/search';
+import { readProjectNetlist } from './eda/project-netlist';
 import { getSchematicGroups, mergeSchematicGroups } from './eda/schematic-groups';
+import { readSchematicScene } from './eda/schematic-scene';
 import { pcbBlockProperties, restorePcbBlockProperties } from './eda/pcb-block-properties';
 import { assertMcpDocumentContext } from './eda/mcp-document-context';
+import { withMcpTargetDocument } from './eda/mcp-target-document';
 import { serializeProjectInfo } from './eda/project-info';
 import { estimateSchematicSheetSpace } from './eda/sheet-space';
 import { rmPartFromDesignator, withTimeout } from './eda/utils';
 import '@copilot/shared/types/eda';
 import { ExplainCircuit } from '@copilot/shared/types/circuit';
 import { McpCommandQueue } from './mcp-command-queue';
+import { executeJsRuns } from './eda/execute-js-runs';
+import { shortDelay } from './eda/editor-timers';
+import { allowPatterns, dryRunImportChanges, IMPORT_DIALOG_ID } from './eda/pcb-import-changes';
 import { mcpCommandTimeoutMs, MCP_TIMEOUT_MESSAGE } from './mcp-command-timeout';
 import {
     type PcbDrcBundle,
@@ -163,8 +181,9 @@ function clearMcpTimeoutTimer(id: string, fallbackTimer?: ReturnType<typeof setT
     if (fallbackTimer !== undefined) clearTimeout(fallbackTimer);
 }
 
+// Settle, poll and retry waits; shortDelay keeps those up to 1 s on time while EasyEDA is in the background.
 function delay(ms: number) {
-    return new Promise(resolve => setTimeout(resolve, ms));
+    return shortDelay(ms);
 }
 
 async function mcpCommandStep<T>(signal: AbortSignal | undefined, action: () => Promise<T>): Promise<T> {
@@ -172,6 +191,11 @@ async function mcpCommandStep<T>(signal: AbortSignal | undefined, action: () => 
     const result = await action();
     signal?.throwIfAborted();
     return result;
+}
+
+function autoRollback(checkpointId: string, scope: RollbackScope, baselineChanged = false): Promise<RollbackOutcome> {
+    return checkpointer.rollback(checkpointId, scope, { baselineChanged })
+        .catch(error => ({ rollback: 'failed' as const, checkpointId, reason: String(error) }));
 }
 
 async function saveRequiredCheckpoint(name: string, purpose: string, signal?: AbortSignal) {
@@ -506,33 +530,6 @@ function formatPath(path: Array<string | number>) {
     ).join('').replace(/^\./, '');
 }
 
-function rawLayerName(raw: number | string) {
-    if (typeof raw === 'string') return raw;
-    return EPCB_LayerId[raw] ?? String(raw);
-}
-
-async function getPcbStackLayers() {
-    const [allLayers, copperLayerCount] = await Promise.all([
-        eda.pcb_Layer.getAllLayers().catch(() => []),
-        eda.pcb_Layer.getTheNumberOfCopperLayers().catch(() => undefined),
-    ]);
-    const layers = allLayers
-        .filter(l => l.layerStatus && l.type === EPCB_LayerType.SIGNAL)
-        .map(l => ({
-            id: l.id,
-            layer: rawLayerName(l.id),
-            name: l.name,
-            type: l.type,
-            status: l.layerStatus,
-            locked: l.locked,
-        }));
-
-    return {
-        copperLayerCount,
-        layers,
-    };
-}
-
 type DesiredNamedNetGroup = { name: string; nets: string[]; };
 
 const GENERATED_PRESET_FIELDS = [
@@ -550,25 +547,16 @@ function asNetRuleEntries(value: unknown): PcbDrcNetRuleEntry[] {
     return structuredClone(value) as PcbDrcNetRuleEntry[];
 }
 
-async function exportRoutingInput() {
-    let lastError: unknown;
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-        try {
-            const file = await eda.pcb_ManufactureData.getAutoRouteJsonFile('Copilot_Routing_Input');
-            const text = file ? await file.text() : '';
-            if (file && text.trim()) return { file, text };
-            lastError = new Error('EasyEDA returned empty autoroute JSON file');
-        } catch (error) {
-            lastError = error;
-        }
-        if (attempt < 2) {
-            await eda.pcb_Document.startCalculatingRatline().catch(() => false);
-            await delay(150 * (attempt + 1));
-        }
-    }
-    throw new Error(
-        `EasyEDA returned empty autoroute JSON file after 3 attempts${lastError instanceof Error ? `: ${lastError.message}` : ''}`,
-    );
+function exportRoutingInput() {
+    return exportRoutingInputFile({
+        getAutoRouteJsonFile: () => eda.pcb_ManufactureData.getAutoRouteJsonFile('Copilot_Routing_Input'),
+        recalculateRatlines: () => eda.pcb_Document.startCalculatingRatline(),
+        delay,
+        hasBoardOutline: () => hasBoardOutline(
+            [eda.pcb_PrimitivePolyline, eda.pcb_PrimitiveLine, eda.pcb_PrimitiveArc],
+            EPCB_LayerId.BOARD_OUTLINE,
+        ),
+    });
 }
 
 function netRuleTemplate(netRules: readonly PcbDrcNetRuleEntry[], name: string): PcbDrcNetRule {
@@ -977,14 +965,24 @@ async function applyPcbDrcRules(bundle: PcbDrcBundle) {
     };
 }
 
-async function routingTransactionStep<T>(stage: string, action: () => Promise<T>) {
-    try {
-        return await action();
-    } catch (error) {
-        throw new Error(
-            `Routing transaction ${stage} failed: ${error instanceof Error ? error.message : String(error)}`,
-        );
+/** Rows per DRC call, shared across groups; only the compact summary is returned. */
+const ROUTING_DRC_ROW_LIMIT = 200;
+const ROUTING_SCOPE_NET_LIMIT = 2000;
+
+/** The one native DRC call of a routing transaction, through the shared single-flight DRC runner. */
+function runRoutingDrc() {
+    return routingDrc(ROUTING_DRC_ROW_LIMIT);
+}
+
+/** Nets the routed copper touches, plus the scope nets the MCP sent (routed and still open). */
+function routingScopeNets(application: RoutingCopperApplication, requested: unknown) {
+    const nets = new Set<string>();
+    for (const item of [...application.tracks, ...application.vias]) if (item.net) nets.add(item.net);
+    for (const zone of application.zones as Array<{ net?: unknown }>) if (typeof zone.net === 'string' && zone.net) nets.add(zone.net);
+    if (Array.isArray(requested)) {
+        for (const net of requested.slice(0, ROUTING_SCOPE_NET_LIMIT)) if (typeof net === 'string' && net) nets.add(net);
     }
+    return [...nets];
 }
 
 function isSaveableDocumentType(documentType: EDMT_EditorDocumentType) {
@@ -1025,6 +1023,9 @@ async function syncCurrentDocument(settleMs = 500, signal?: AbortSignal) {
         () => eda.dmt_EditorControl.closeDocument(document.tabId || document.uuid),
     );
     if (!closed) throw new Error(`Failed to close current document: ${document.uuid}`);
+    // Closing the tab is the recovery for a hung DRC, and the board may have changed since the last run
+    // (routing calls this too): the next check starts fresh. Done here so a failed reopen still forgets it.
+    drcRuns.forget(document.uuid);
 
     await delay(settleMs);
     signal?.throwIfAborted();
@@ -1335,12 +1336,14 @@ async function openSchematic() {
     const board = await eda.dmt_Board.getCurrentBoardInfo().catch(e => undefined);
     if (!board || !board.schematic || !board.schematic.page?.[0]?.uuid) return;
     await eda.dmt_EditorControl.openDocument(board.schematic.page[0].uuid).catch(e => undefined);
-    await new Promise(resolve => setTimeout(resolve, 400));
+    await delay(400);
 }
 
-async function readAllSchematicPages<T>(readPage: () => Promise<T>): Promise<T[]> {
+/** Read every page of the current schematic in turn. `readPage` gets one project netlist export shared by all pages. */
+async function readAllSchematicPages<T>(readPage: (netlist: ProjectNetlistReader) => Promise<T>): Promise<T[]> {
     const originalDocument = await eda.dmt_SelectControl.getCurrentDocumentInfo().catch(() => undefined);
     const results: T[] = [];
+    const netlist = sharedProjectNetlist();
     try {
         await openSchematic();
         const allPages = await eda.dmt_Schematic.getCurrentSchematicAllSchematicPagesInfo().catch(() => undefined);
@@ -1349,7 +1352,7 @@ async function readAllSchematicPages<T>(readPage: () => Promise<T>): Promise<T[]
         for (const page of allPages) {
             await eda.dmt_EditorControl.openDocument(page.uuid);
             await delay(400);
-            results.push(await readPage());
+            results.push(await readPage(netlist));
         }
         return results;
     } finally {
@@ -1438,13 +1441,24 @@ async function handleMessage(message: McpMessage, connectionEpoch: number, signa
             const inputs = body.inputs ?? {};
             if (!inputs || typeof inputs !== 'object' || Array.isArray(inputs)
                 || Object.values(inputs).some(value => typeof value !== 'string')) throw new Error('JavaScript inputs must be named strings.');
-            reply(true, await checkpointScopes.execute({ code: body.code, inputs: inputs as Record<string, string>, checkpointScope: body.checkpointScope }, eda, connectionEpoch, signal));
+            reply(true, await checkpointScopes.execute({ code: body.code, inputs: inputs as Record<string, string>, checkpointScope: body.checkpointScope,
+                runId: body.runId, deadlineAt: body[MCP_DEADLINE_FIELD], detach: body.detach }, eda, connectionEpoch, signal));
+            return;
+        }
+
+        if (message.event === 'execute-js-status') {
+            reply(true, executeJsRuns.status(body.runId));
+            return;
+        }
+
+        if (message.event === 'execute-js-cancel') {
+            reply(true, executeJsRuns.cancel(body.runId));
             return;
         }
 
         if (message.event === 'get-schematic-groups') {
             const result = body.get_full_schematic_groups === true
-                ? mergeSchematicGroups(await readAllSchematicPages(() => getSchematicGroups()))
+                ? mergeSchematicGroups(await readAllSchematicPages(netlist => getSchematicGroups(undefined, { netlist })))
                 : await getSchematicGroups();
             reply(true, result);
             return;
@@ -1452,8 +1466,27 @@ async function handleMessage(message: McpMessage, connectionEpoch: number, signa
 
         if (message.event === 'get-schematic') {
             const primitiveIds = await eda.sch_PrimitiveComponent.getAllPrimitiveId().catch(() => []);
-            const schematic = await getSchematic([...primitiveIds], { disableExtractPos: true, includePortStyles: body.includePortStyles === true });
+            const schematic = await getSchematic([...primitiveIds], {
+                disableExtractPos: true, includePortStyles: body.includePortStyles === true,
+                // Only the get_schematic read asks for this; extract and beautify must still fail without a netlist.
+                ...(body.geometry_fallback === true ? { geometryFallback: {} } : {}),
+            });
             reply(true, schematic);
+            return;
+        }
+
+        if (message.event === 'get-schematic-scene') {
+            reply(true, await readSchematicScene({ region: body.region }));
+            return;
+        }
+
+        if (message.event === 'lcsc-device') {
+            reply(true, await lcscDevice(body.lcsc));
+            return;
+        }
+
+        if (message.event === 'get-project-netlist') {
+            reply(true, await readProjectNetlist());
             return;
         }
 
@@ -1469,22 +1502,47 @@ async function handleMessage(message: McpMessage, connectionEpoch: number, signa
             return;
         }
 
+        if (message.event === 'edit-schematic') {
+            reply(true, await editSchematic(body, { checkpointer, signal, guard: () => assertMcpDocumentContext(message.event, body) }));
+            return;
+        }
+
+        if (message.event === 'edit-pcb') {
+            reply(true, await editPcb(body, { checkpointer, signal, guard: () => assertMcpDocumentContext(message.event, body) }));
+            return;
+        }
+
         if (message.event === 'get-multi-page-schematic') {
-            const fullSch: ExplainCircuit = { components: [] };
+            const fullSch: ExplainCircuit & { warnings?: string[] } = { components: [] };
             const extractFootprintUuid = !!body.extractFootprintUuid;
-            const pages = await readAllSchematicPages(async () => {
+            const geometryFallback = body.geometry_fallback === true;
+            let page = 0;
+            const pages = await readAllSchematicPages(async netlist => {
                 const primitiveIds = await eda.sch_PrimitiveComponent.getAllPrimitiveId().catch(() => []);
-                return getSchematic([...primitiveIds], { extractFootprintUuid, disableExtractPos: true });
+                // Unnamed geometry nets are per page, so each page names them apart.
+                page++;
+                return getSchematic([...primitiveIds], {
+                    extractFootprintUuid, disableExtractPos: true, netlist,
+                    ...(geometryFallback ? { geometryFallback: { prefix: `$geo${page}_` } } : {}),
+                });
             });
+            const warnings = new Set<string>();
             for (const schematic of pages) {
                 fullSch.components.push(...schematic.components);
+                for (const warning of schematic.warnings ?? []) warnings.add(warning);
             }
+            if (warnings.size) fullSch.warnings = [...warnings];
             reply(true, fullSch);
             return;
         }
 
         if (message.event === 'get-pcb') {
             reply(true, await getPcb());
+            return;
+        }
+
+        if (message.event === 'get-pcb-geometry') {
+            reply(true, await getPcbGeometry(body as PcbGeometryRequest));
             return;
         }
 
@@ -1558,54 +1616,32 @@ async function handleMessage(message: McpMessage, connectionEpoch: number, signa
                     const application = readRoutingApplication(body.application);
                     if (bundle !== undefined) assertDrcBundle(bundle);
 
-                    // DRC, selective copper deletion, new geometry, refill, and native
-                    // verification share one recovery boundary.
-                    const checkpointId = await saveRequiredCheckpoint(
-                        'Before PCB routing',
-                        'routing transaction',
-                        signal,
+                    const hasBoardMutation = Boolean(
+                        application.copperLayerCount !== undefined
+                        || application.clearRouting
+                        || application.tracks.length
+                        || application.vias.length
+                        || application.zones.length,
                     );
-                    const step = <T>(action: () => Promise<T>) => mcpCommandStep(signal, async () => {
-                        await assertMcpDocumentContext(message.event, body);
-                        return action();
+                    const deadlineAt = typeof body[MCP_DEADLINE_FIELD] === 'number'
+                        ? body[MCP_DEADLINE_FIELD] as number
+                        : undefined;
+                    return runRoutingTransaction({
+                        saveCheckpoint: () => saveRequiredCheckpoint('Before PCB routing', 'routing transaction', signal),
+                        ...(bundle === undefined ? {} : { applyRules: () => applyPcbDrcRules(bundle) }),
+                        ...(hasBoardMutation ? { applyCopper: () => applyRoutingCopper(application) } : {}),
+                        sync: () => syncCurrentDocument(500, signal),
+                        drc: runRoutingDrc,
+                        rollback: checkpointId => autoRollback(checkpointId, PCB_ROUTING_ROLLBACK_SCOPE),
+                        step: action => mcpCommandStep(signal, async () => {
+                            await assertMcpDocumentContext(message.event, body);
+                            return action();
+                        }),
+                        isAborted: () => Boolean(signal?.aborted),
+                        refusedError: rollbackError,
+                        deadlineAt,
+                        scopeNets: routingScopeNets(application, body.scopeNets),
                     });
-                    try {
-                        const rules = bundle === undefined ? undefined : await step(() => (
-                            routingTransactionStep('DRC rule application', () => applyPcbDrcRules(bundle))
-                        ));
-                        const hasBoardMutation = Boolean(
-                            application.copperLayerCount !== undefined
-                            || application.clearRouting
-                            || application.tracks.length
-                            || application.vias.length
-                            || application.zones.length,
-                        );
-                        const copper = hasBoardMutation
-                            ? await step(() => (
-                                routingTransactionStep('board application', () => applyRoutingCopper(application))
-                            ))
-                            : undefined;
-                        await step(() => (
-                            routingTransactionStep('document synchronization', () => syncCurrentDocument(500, signal))
-                        ));
-                        const drc = await step(() => (
-                            routingTransactionStep('native DRC verification', () => checkPcbDrc(1))
-                        ));
-                        const hasViolations = drc.some(category => category.list.some(group => group.list.length));
-                        return {
-                            applied: true,
-                            checkpointId,
-                            rulesApplied: Boolean(rules),
-                            boardApplied: Boolean(copper),
-                            ...(copper?.zoneRebuild ? { pours: copper.zoneRebuild } : {}),
-                            nativeVerification: hasViolations ? 'failed' : 'passed',
-                        };
-                    } catch (error) {
-                        if (signal?.aborted) throw error;
-                        const restored = await checkpointer.restore(checkpointId, true).catch(() => false);
-                        const message = error instanceof Error ? error.message : String(error);
-                        throw new Error(restored ? `${message}; routing transaction rolled back` : `${message}; routing rollback failed`);
-                    }
                 })();
                 if (operationId) routingApplicationCache.set(operationId, applicationTask);
             }
@@ -1734,13 +1770,13 @@ async function handleMessage(message: McpMessage, connectionEpoch: number, signa
             return;
         }
 
-        if (message.event === 'check-pcb-drc') {
-            const limit = typeof body.limit === 'number' && Number.isFinite(body.limit) && body.limit > 0
-                ? Math.floor(body.limit)
-                : 24;
+        if (message.event === 'check-schematic-drc') {
+            reply(true, await checkSchematicDrc(body, signal));
+            return;
+        }
 
-            const result = await checkPcbDrc(limit);
-            reply(true, result);
+        if (message.event === 'check-pcb-drc') {
+            reply(true, await checkPcbDrcCommand(body, body[MCP_DEADLINE_FIELD]));
             return;
         }
 
@@ -1752,7 +1788,7 @@ async function handleMessage(message: McpMessage, connectionEpoch: number, signa
                 ? Math.floor(body.drc_limit)
                 : 24;
 
-            const result = await inspectNet(netName, drcLimit);
+            const result = await inspectNet(netName, drcLimit, drcWaitMs(body.drc_wait_ms, body[MCP_DEADLINE_FIELD]));
             reply(true, result);
             return;
         }
@@ -1887,6 +1923,15 @@ async function handleMessage(message: McpMessage, connectionEpoch: number, signa
 
         if (message.event === 'import-pcb-changes') {
             const schematicUuid = typeof body.schematicUuid === 'string' ? body.schematicUuid : undefined;
+            if (body.dryRun === true) {
+                return reply(true, await dryRunImportChanges({
+                    schematicUuid,
+                    allow: allowPatterns(body.allow),
+                    expectCount: typeof body.expectCount === 'number' ? body.expectCount : undefined,
+                    signal,
+                }));
+            }
+
             const autoApply = body.autoApply === true;
             const readComponents = async () => {
                 try {
@@ -1918,7 +1963,7 @@ async function handleMessage(message: McpMessage, connectionEpoch: number, signa
                         return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
                     };
                     // Prefer EasyEDA's stable ids; fall back to localized titles if they change.
-                    const dialogById = doc.getElementById('dlgShowImportChanges');
+                    const dialogById = doc.getElementById(IMPORT_DIALOG_ID);
                     const title = dialogById && visible(dialogById)
                         ? dialogById
                         : Array.from(doc.querySelectorAll('body *')).find(element => (
@@ -1989,7 +2034,10 @@ async function handleMessage(message: McpMessage, connectionEpoch: number, signa
             await mcpCommandStep(
                 signal,
                 () => assembleCircuit(circuit as Parameters<typeof assembleCircuit>[0], signal),
-            );
+            ).catch(error => {
+                // Report a refused rollback against the persistent checkpoint, which list_checkpoints shows.
+                throw isRollbackRefused(error) ? error.retarget(checkpointId) : error;
+            });
             const sheetSpace = await withTimeout(
                 estimateSchematicSheetSpace(),
                 5000,
@@ -2028,6 +2076,9 @@ async function handleMessage(message: McpMessage, connectionEpoch: number, signa
             }
 
             let mutationStarted = false;
+            // The checkpoint came from an earlier command; another agent or the user may have edited since.
+            const baselineChanged = !await mcpCommandStep(signal, () => checkpointer.matchesCurrentPage(checkpointId));
+            const rollbackScope = beautifyRollbackScope(expectedDesignators);
             try {
                 const componentIdentities = await mcpCommandStep(
                     signal,
@@ -2035,7 +2086,8 @@ async function handleMessage(message: McpMessage, connectionEpoch: number, signa
                 );
                 mutationStarted = true;
 
-                await mcpCommandStep(signal, () => deleteCopilotBlockBoxes());
+                const blockBoxIds = await mcpCommandStep(signal, () => deleteCopilotBlockBoxes());
+                for (const id of blockBoxIds ?? []) rollbackScope.ids.add(id);
 
                 const wireIds = await mcpCommandStep(
                     signal,
@@ -2050,6 +2102,7 @@ async function handleMessage(message: McpMessage, connectionEpoch: number, signa
                     signal,
                     () => getBeautifyComponentIds(expectedDesignators),
                 );
+                for (const id of componentIds) rollbackScope.ids.add(id);
                 if (componentIds.length) {
                     const deleted = await mcpCommandStep(
                         signal,
@@ -2088,11 +2141,11 @@ async function handleMessage(message: McpMessage, connectionEpoch: number, signa
                 reply(true, { assembled: true, checkpointId, ...(sheetSpace ? { sheetSpace } : {}) });
             } catch (error) {
                 if (mutationStarted && !signal?.aborted) {
-                    const restored = await checkpointer.restore(checkpointId, true).catch(() => false);
-                    if (!restored) {
-                        const message = error instanceof Error ? error.message : String(error);
-                        throw new Error(`${message}; automatic checkpoint restore failed`);
-                    }
+                    // A nested rollback that refused means foreign changes exist: never restore over them.
+                    if (isRollbackRefused(error)) throw error.retarget(checkpointId);
+                    const outcome = await autoRollback(checkpointId, rollbackScope, baselineChanged);
+                    // Refused, failed, or restored with a read-back that still differs: say so.
+                    throw rollbackError(error, outcome);
                 }
                 throw error;
             }
@@ -2172,6 +2225,18 @@ function replyMcpError(message: McpMessage, error: string, connectionEpoch: numb
     });
 }
 
+/**
+ * execute-js-status only reads the in-memory run registry, and execute-js-cancel only revokes a background
+ * script's eda scope. Answer them at once: queued, they would wait behind the long command they ask about.
+ */
+function replyExecuteJsStatus(message: McpMessage, connectionEpoch: number) {
+    if (connectionEpoch !== state.connectionEpoch || !state.isRegistered) return;
+    const body = parseBody<{ id?: string; runId?: unknown }>(message);
+    if (!body?.id) return;
+    const result = message.event === 'execute-js-cancel' ? executeJsRuns.cancel(body.runId) : executeJsRuns.status(body.runId);
+    send(`${message.event}:result`, { id: body.id, ok: true, result });
+}
+
 function replyMcpQueueFull(message: McpMessage, connectionEpoch: number) {
     replyMcpError(
         message,
@@ -2221,7 +2286,7 @@ async function handleQueuedMcpMessage(message: McpMessage, connectionEpoch: numb
 
     try {
         await withTimeout(
-            signal => handleMessage(message, connectionEpoch, signal),
+            signal => withMcpTargetDocument(message.event, body, signal, () => handleMessage(message, connectionEpoch, signal)),
             mcpCommandTimeoutMs(message.event, deadlineAt),
             MCP_TIMEOUT_MESSAGE,
             parentSignal,
@@ -2282,6 +2347,11 @@ function tryConnectMcp(showErrors = false) {
 
                 if (message.event === 'cancel-command') {
                     cancelMcpCommand(message);
+                    return;
+                }
+
+                if (message.event === 'execute-js-status' || message.event === 'execute-js-cancel') {
+                    replyExecuteJsStatus(message, connectionEpoch);
                     return;
                 }
 

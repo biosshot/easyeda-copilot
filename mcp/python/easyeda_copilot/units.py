@@ -2,7 +2,7 @@
 import math
 from types import MappingProxyType
 
-OBSERVED_PCB_UNITS = MappingProxyType({'primitive_mm_per_unit': .0254, 'poured_mm_per_unit': .254})
+OBSERVED_PCB_UNITS = MappingProxyType({'primitive_mm_per_unit': .0254, 'poured_mm_per_unit': .254, 'component_pin_hole_mm_per_unit': .254, 'drc_pos_mm_per_unit': .254})
 
 def _finite(value, name):
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):

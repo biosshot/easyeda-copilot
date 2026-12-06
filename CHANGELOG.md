@@ -2,6 +2,89 @@
 
 ## Unreleased
 
+### Schematic editing
+
+- Add `edit_schematic`: a batch of native edits on one schematic page in one checkpoint, all or nothing. Ops are `move`, `move_by`, `rotate`, `delete` (parts, wires, net flags, net ports, texts by id or exact content), `wire` (orthogonal, one segment per native call), `flag` (power or ground, optional stub wire), `port`, `no_connect`, `label`, `set_net`, `set_prop` (designator, value, DNP, part numbers, properties), `page_size` and `add`. Pins are addressed as `U4.12` or `U4.REF_SEL`. Every op is validated before anything changes; `dry_run` returns the resolved plan; ops can come from a JSON file with `file_path`, and `document_uuid` addresses a page that is not the active tab. Any failure restores the checkpoint and names the failed op. Net flags and ports, which the native modify refuses, are moved and turned by recreating them. Covers deleting text and placing net symbols (#86).
+- `label` draws a stub from a pin, names it and reads the name back. A left stub defaults to twice the text width, because EasyEDA starts a wire's net text at the wire's midpoint. `set_net` renames the net of a flag or port (optionally with a new kind or direction) or names a wire.
+- `add` places a library part by LCSC number or device id (`library_uuid: "lcsc"` or `"system"` maps to the system library), clears the no-connect markers it arrives with and returns its pins. `unit` (a sub-part name or `".N"`) places one unit of a multi-unit device, checked against the library's sub-parts and read back; several units of one device can share a designator, each unit once, also across batches.
+- `wire` checks its path against every part pin. A corner or segment that would cross another pin takes the other corner order (with a warning) or is refused, instead of shorting the pin.
+- A flag or port on a pin connects only through the zero-length wire EasyEDA adds under it. That wire is never deleted; flag and port ops warn when it is missing, when a moved flag or port lands on no wire or pin, and when a moved one leaves its old wire behind with no symbol on it.
+- `rotate` and `add` treat rotation as the value EasyEDA reads back and verify every write. EasyEDA's create calls turn 90 and 270 the other way from `modify`, so a new part is corrected once; any other mismatch, or a mirror that does not stick, fails the batch. Results include `rotations` and `placed[].rotation`.
+- `set_prop` writes part numbers to the component state fields and reads them back; `page_size` reads the sheet size back. `delete` accepts the wire run ids (`id#k`) that `get_schematic` geometry returns.
+- A pin reference that matches several pins with the same number is refused with their positions, asking for `[x, y]` (wire end) or `at` (flag, port).
+- A failed `delete` no longer has its automatic rollback refused because of the zero-length wires its own flags and ports took with them. A delete counts as done once `get(id)` no longer finds the target, even while `getAllPrimitiveId()` still lists it (EasyEDA can keep a stale list after a quick run of deletes). A target still found after three delete calls is re-read for about 2 s more before the op fails.
+
+### Schematic reads and checks
+
+- `get_schematic` takes `include_geometry: true` (and an optional `region`) and returns the page as SchematicScene v1 (`shared/types/schematic-scene.ts`): parts with boxes and absolute pin coordinates, nets, no-connect flags and pin sides; wire polylines with nets; power and ground flags, net ports and net labels; designator, value, attribute and free-text boxes; the sheet frame and title block. Boxes come from the native `getPrimitivesBBox` when it returns a plausible one, otherwise they are estimated. `warnings` list estimated boxes, flags touching a pin with no wire under them, zero-length wires with no symbol, wires on no-connect pins and pins off the integer grid. A failed read gives a partial scene with `warnings` instead of an error. Without `include_geometry` the output is unchanged.
+- `get_schematic({ netlist: true })` returns a project netlist digest, also with a PCB tab active (the linked schematic is opened for the export and the tab restored). `save` writes it to a file; `compare_to` diffs a saved digest with the current one by which pins share a net, so renumbered automatic nets count as no change.
+- When every netlist export fails, `get_schematic` takes pin nets from the page's wires, flags and ports (`$geo<n>` for unnamed nets) and says so in `warnings`, instead of failing. A flag or port joins its pin through the zero-length wire under it. Extract, beautify and `make_pcb_layout` still need a netlist. "Failed export netlist" carries the native error, and the export falls back to the EasyEDA format.
+- `get_schematic` with `get_full_schematic`, `get_schematic_groups` with `get_full_schematic_groups` and `make_pcb_layout` export the project netlist once per read instead of once per page.
+- New `check_schematic_drc` tool: runs EasyEDA's schematic DRC without its panel and returns the counts per type with a `pass`, `warnings` or `errors` status, or `unknown` when a row cannot be read (never a pass). It takes `document_uuid` or the pin and works from a schematic page or its linked PCB. EasyEDA supplies counts only, no messages.
+- `component_search` resolves an LCSC part number (`C…`) that the keyword search misses through the library (`match: "lcsc_code"`), or adds a hint when it cannot.
+- The unused-symbol sweep after removing components reads each symbol on its own, so one unreadable id no longer stops the cleanup.
+
+### PCB reads
+
+- `get_current_pcb({ include_geometry: true })` writes a per-primitive dump of the PCB to a JSON file and returns `saved_to` with counts: tracks, non-copper lines, arcs, vias, parts with bbox and pads, free pads, pours, fills, rule regions, the board outline and every other polyline (silkscreen, document and the like), all with primitive ids, in mm in the native frame with native layer ids. `bbox`, `layers` and `nets` narrow it. A native read that fails leaves its section empty with a warning naming the call. The new `geometry_dump.py` example turns the dump into a `copper_check.py` snapshot and carries the dump's warnings through to the result.
+- `get_pcb_drc_rules`, `check_pcb_drc`, `inspect_net`, `inspect_component`, `get_current_pcb`, `get_pcb_stack_layers` and `preview_pcb` accept `document_uuid`. They act on that PCB or on the active tab, and ignore a `pin_document` pin.
+- `check_pcb_drc` rows carry `pos` in mm, `obj_type`, `min_distance` and `should_be` when EasyEDA supplies them; nested native findings are no longer dropped. A `bbox` input filters findings by position, and `all_rows_file` writes every finding to a JSON file.
+- `check_pcb_drc`, `inspect_net` and the DRC after routing share one native DRC run per PCB. A call waits at most `wait_s` (default 45 s, at most 120 s) and returns `status: "done"`, `"running"` (call again to collect the same run) or `"aborted"` (the check hung; the reply names the recovery steps). A call never starts a second native check while one is running, `sync_current_document` forgets the run (the recovery step for a hung check), and a finished result is not served after 3 minutes. **The reply is now an object with `status`, not a bare category array.**
+- `get_current_pcb` and `inspect_component` report each component's `x` and `y` to 0.0001 mm (they were rounded to 0.1 mm), `rotate` and `primitive_id`; `inspect_component` adds its `bbox` in mm and `pad_positions`.
+- `get_pcb_component_sizes` lists components it could not size (`unresolved`) and designators missing from the schematic.
+- `get_pcb_stack_layers` reports each layer's `inactive_transparency` and warns when the multi-layer or hole layer is fully transparent, which hides vias and holes.
+- `preview_pcb` renders a PCB that has no board outline, framed on its copper and parts, with a note.
+- Pad hole offsets from `pcb_PrimitivePad` are read as mil, like the hole size; they were scaled ten times too far. The Node and Python SDK unit tables gain the 10-mil hole scale and the DRC position scale.
+- The `check_pcb_drc` docs warn that connection counts are stale until the PCB is synced, that a ratline end is not a violation location, and that every pour new vias cross must be rebuilt.
+
+### PCB editing
+
+- Add `edit_pcb`: a batch of native PCB edits in one checkpoint, all or nothing, in mm in the native frame (Y up). Ops are `track` (copper, one native line per segment), `via`, `polyline` (silkscreen, outline, document and other non-copper layers), `delete` (tracks, arcs, vias and polylines by id; parts and footprint pads and vias are refused), `set_track`, `set_via`, `set_polyline` and `place` (move, turn or flip a part; returns its read-back pose and pads in mm). Every op is validated first; `dry_run` returns the plan. Every write is read back, so tracks EasyEDA merges or splits are reported as `created`, `changed` and `deleted` ids, and a delete that returns true without deleting fails. A track merged into copper of another width gives a warning; a `set_track` width that reads back more than 1 mil off fails the op. A failure rolls back through the guarded rollback, names the failed op and appends what the restore read-back reports. Takes `document_uuid` (a PCB) but not the `pin_document` pin. Pours are not refilled.
+
+### PCB routing
+
+- `run_pcb_router_dsl` cleanup removes only routing copper (tracks, arcs, fills and polylines on copper layers). Silkscreen, document and mechanical graphics, keep-out and rule regions, and footprint pad vias are kept. Every delete is read back; a delete EasyEDA reports as done but does not perform fails the transaction. A `clearRouting(...)` cleanup reports what it deleted in `copper.cleared`.
+- Routed copper that breaks the effective rules (forbidden layers, narrow tracks, small vias, or the router's own diagnostics) is refused before anything is written, unless `apply_rule_violations: true` is passed; applied violations are listed in `rule_violations_applied`.
+- Track points are normalised to EasyEDA's resolution and near-duplicate vertices are merged (`copper.segments_dropped`); a create failure names the track, net, layer and segment.
+- Applied copper is kept when native DRC fails or does not finish in time (`drc: "unavailable"` with `drc_error`). `drc_summary` gives `violation_count`, `by_category` and the first rows that name routed or still-open nets.
+- A PCB without a board outline gives a clear "no board outline" error.
+- The docs explain `KRT_FIXED_COPPER_CHANGED`, that `runRouting()` refuses rules weaker than the board DRC (use `runAll()`), and list native PCB write traps. The Shapely examples grow filled pour rings to the real copper edge and add offline copper checks (connectivity islands, clearance including region overrides, hole clearances, same-net seams).
+
+### PCB changes import
+
+- `import_pcb_changes` takes `dry_run: true`: it opens the Import Changes dialog, reads its change rows (`group|action|object|before|after|ticked`, for example `C1|Add Component|C1|-|C1|true`), closes it with Cancel and imports nothing. It returns the rows, the groups, whether "Contains Design Rules" is ticked and a `verdict` checked against `allow` (regular expressions every row must match) and `expect_count`. No dialog is reported as `status: "no_dialog"`, never as zero rows. `dry_run` and `auto_apply` cannot be combined, and unknown keys are refused, so a misspelt `dry_run` never starts a real import.
+- Opening the dialog can still change the PCB: EasyEDA 3.2 fills an empty "Unique ID" on PCB components even when the dialog is cancelled. The dry run compares the PCB source before and after and reports a difference as `source_changed` with a note; restoring a checkpoint saved before the dry run undoes it.
+
+### Checkpoints and rollback
+
+- Automatic rollback after a failed operation no longer wipes changes made on the page by someone else since the checkpoint. Before restoring, the checkpoint is compared record by record with the current page; changes outside the failed operation's own records make the rollback refuse and leave the page untouched, ending the error with `ROLLBACK_REFUSED {...,"checkpointId":...}` so the agent can restore explicitly. Unknown record formats refuse rather than restore.
+- Automatic rollback always restores by explicit checkpoint ID instead of the last checkpoint taken. `restore_checkpoint_for_current_page` remains an unguarded, explicit restore, and now refuses unknown keys (a misspelt `checkpoint_id` used to restore the newest checkpoint).
+- The restore read-back names what still differs (`restore_mismatch`, or `restore_check_error` when the read-back failed), in the restore result and at the end of every automatically rolled-back error. Rewrites EasyEDA makes whenever it loads a source (key order, layer colours, default rule entries, the `zIndex` of schematic attributes, which loading rewrites) do not count as a difference.
+- PCB checkpoints keep the PCB's region rules. When a restore loses region rule fields (EasyEDA Pro 3.2 keeps them in the region's `RULE_SELECTOR` record), they are written back with `overwriteRegionRules` and `region_rules_reapplied` reports the outcome. A restore that writes region rule assignments returns `region_rules_warning`, because EasyEDA can still drop them at the next save. Nothing is compared or written after a tab switch.
+- Repeated read-only `execute_js` calls on an unchanged document reuse the newest stored checkpoint instead of storing a new one each time. New checkpoints store a fingerprint that leaves out the page header fields EasyEDA rewrites on every read.
+
+### Multiple agents
+
+- `document_uuid` on `get_schematic`, `get_schematic_groups`, `extract_circuit_on_current_page`, `beautify_schematic_on_current_page`, `annotate_designators`, `execute_js`, `save_doc` and the checkpoint tools. Within one queued command the extension opens that document, checks its type, runs the command and returns to the previous tab, so another agent's tab switch no longer redirects a request. An extension that does not support this rejects the command instead of reading the active tab. `pin_document` sets a per-MCP-process default. Without `document_uuid` or a pin, behaviour is unchanged.
+- Page leases: `lock_page`, `unlock_page` and `list_page_locks`. The bridge owner keeps the leases, so every MCP process and SDK session on it sees them. While another client holds a lease, edits to that document are refused at once with a structured `page_locked` error naming the holder, reason and expiry. This covers managed mutations, `execute_js`, checkpoint restore, router application, PCB import, document delete and rename, and project-wide annotation. Reads stay allowed. Leases expire after `ttl_s` (default 600 s, at most 3600 s) and end when the holding process disconnects. The Node.js and Python SDK `connect` accept `clientId` / `client_id` to act as an agent's lease holder.
+- Bridge timeouts and "command queue is full" errors say how many earlier requests to the same EasyEDA window were still pending, and how many came from other MCP clients.
+
+### JavaScript execution
+
+- `execute_js` returns the script's console output as `logs: [{level, text}]`, also on errors and timeouts (at most 200 entries or 32 KiB; `logs_omitted` counts the rest and `logs_artifact` holds all of them). The global `console` is never replaced.
+- A timeout reports its phase (`checkpoint`, `execute` or `serialize`), the checkpoint and the logs so far. If the script was still running, a later `wait_operation` returns the real late outcome (`completed_after_timeout: true`); `wait_operation` keeps polling until `wait_ms` ends.
+- `background: true` runs a long read-only script after the usual checkpoint and returns at once with `still_running`. `wait_operation` collects its result and logs, and `cancel_operation` revokes its `eda` so its next call fails. It runs on the active tab only.
+- `input_files` values can be a bare absolute path, and `encoding: "json"` parses the file on the MCP host; malformed JSON fails before any checkpoint, naming the input.
+- Artifacts with a generic MIME type are recognised as PDF, PNG, JPEG or zip by their signature. A binary value nested inside the result is reported with its path.
+- Errors after a timeout or cancellation revoked `eda` say so (`revoked: true`) instead of a bare TypeError, and a script that fails on `undefined` while reading a missing input gets a hint.
+- The extension answers `execute_js` status queries before the command queue. Short settle delays and write loops wait through a MessageChannel tick that EasyEDA does not throttle in a background window.
+- The docs list the runtime rules (throttled timers, shared `globalThis`, enums not defined inside `execute_js`) and the schematic and PCB API traps for hand-written scripts.
+
+### Other fixes
+
+- `modify_name` checks a page rename against the project tree, polling while the tree lags. If the rename did not take, it saves the page and retries, then refreshes the parent schematic and retries. The result says whether it was `verified`, and `native_refused: true` when EasyEDA refused the rename.
+- SIGINT and SIGTERM end a CLI daemon that `stop` left in broker-only mode.
+
 ### PCB fixes
 
 - Clear only copper in `clearRouting(...)`. Tracks and zones are limited to copper layers and rule regions are no longer cleared as zones, so `clearRouting({ nets: "all" })` keeps rule regions and the lines, arcs, polylines and fills on silkscreen and other non-copper layers. Selected-net scopes clear the same copper as before.

@@ -92,3 +92,31 @@ test('routing pad-hole capture returns drilled pads with the native plating flag
         [['npth', false, 2.54, -1.27, 'MULTI', 'TOOL', ['ROUND', 1.152]], ['j1-pin', true, 2.54, -1.27, 'MULTI', 'TOOL', ['ROUND', 1]]]);
     assert.equal(holes[0].rotation, Math.PI / 2);
 });
+
+test('routing pad-hole capture reads hole offsets in mil, like the hole size', async (t) => {
+    const api = (globalThis as unknown as { eda: Record<string, unknown> }).eda;
+    const originalPad = api.pcb_PrimitivePad;
+    t.after(() => { api.pcb_PrimitivePad = originalPad; });
+    api.pcb_PrimitivePad = { getAll: async () => [{
+        getState_PrimitiveId: () => 'slot', getState_Pad: () => ['OVAL', 60, 100],
+        getState_X: () => 0, getState_Y: () => 0, getState_Net: () => '', getState_PadNumber: () => '1',
+        getState_Layer: () => 12, getState_Rotation: () => 0, getState_Hole: () => ['SLOT', 39.37008, 78.74016],
+        getState_HoleOffsetX: () => 10, getState_HoleOffsetY: () => -5, getState_HoleRotation: () => 0,
+        getState_Metallization: () => true, getState_SpecialPad: () => [],
+    }] };
+    const { getPcbPadHoles } = await import('../src/eda/pcb.ts');
+    const [hole] = await getPcbPadHoles();
+    assert.deepEqual([hole.hole?.offsetX, hole.hole?.offsetY], [0.254, -0.127]);
+    assert.deepEqual(hole.hole?.data, ['SLOT', 1, 2]);
+});
+
+test('a PCB without an outline still gives a preview read, but no routing capture', async (t) => {
+    const api = (globalThis as any).eda;
+    const originalPolyline = api.pcb_PrimitivePolyline.getAll, originalLine = api.pcb_PrimitiveLine.getAll;
+    t.after(() => { api.pcb_PrimitivePolyline.getAll = originalPolyline; api.pcb_PrimitiveLine.getAll = originalLine; });
+    api.pcb_PrimitivePolyline.getAll = async () => [];
+    api.pcb_PrimitiveLine.getAll = async () => [];
+    const { getPcbRaw } = await import('../src/eda/pcb.ts');
+    assert.equal((await getPcbRaw()).board, undefined);
+    await assert.rejects(getPcbRaw(true), /Board outline is missing/);
+});
