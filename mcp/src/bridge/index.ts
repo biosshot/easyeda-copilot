@@ -1,8 +1,22 @@
 import { abortable, currentSignal, currentTarget } from '../operations/cancellation';
+import { documentRequestBody } from '../operations/document-target';
 import { commandTimeoutMs, TIMEOUT_POLICY } from '@copilot/shared/timeout-policy';
 import { randomUUID } from 'node:crypto';
 import { WebSocket, WebSocketServer } from 'ws';
 import { EXECUTE_JS_MAX_WIRE_BYTES } from '@copilot/shared/types/execute-js';
+import {
+    asPageLockedError,
+    leaseFromInfo,
+    MUTATING_EVENTS,
+    PAGE_LEASE_FEATURE,
+    pageLeaseInfo,
+    pageLeaseKey,
+    PageLeaseTable,
+    PageLockedError,
+    requestDocumentScope,
+    type PageLeaseHolder,
+    type PageLeaseInfo,
+} from './page-leases';
 
 type WsMessage = {
     event: string;
@@ -24,9 +38,27 @@ export type Bridge = {
     selectEasyEdaInstance(instanceId: string): Promise<EasyEdaInstance>;
     getSelectedEasyEdaInstance(): Promise<EasyEdaInstance | undefined>;
     getSelectedEasyEdaInstanceId?(): string | undefined;
+    /** Per-MCP-process default document for tools that accept document_uuid. null clears it. */
+    pinDocument?(documentUuid: string | null): void;
+    getPinnedDocumentUuid?(): string | undefined;
     getVersionWarning(mcpVersion: string): Promise<string | undefined>;
     enterBrokerOnlyMode(): boolean;
     close(): Promise<void>;
+    /** Page leases (optional so partial test bridges and older embedders keep working). */
+    getClientId?(): string;
+    lockPage?(request: PageLockRequest): Promise<PageLeaseInfo>;
+    unlockPage?(target: { instanceId: string; documentUuid: string }): Promise<{ released: boolean }>;
+    listPageLocks?(): Promise<PageLeaseInfo[]>;
+    /** Throw PageLockedError when another client leases the target document (or, instance-wide, any page). */
+    assertDocumentWritable?(target: { instanceId: string; documentUuid?: string }, options?: { instanceWide?: boolean }): Promise<void>;
+};
+
+export type PageLockRequest = {
+    instanceId: string;
+    documentUuid: string;
+    ttlMs: number;
+    reason: string;
+    clientName?: string;
 };
 
 type PendingRequest = {
@@ -35,6 +67,8 @@ type PendingRequest = {
     timer: ReturnType<typeof setTimeout>;
     deadlineAt: number;
     targetInstanceId?: string;
+    clientId?: string;
+    queueNote?: string;
 };
 
 type EasyEdaClient = EasyEdaInstance & {
@@ -45,11 +79,21 @@ type SocketRole = 'unknown' | 'easyeda' | 'proxy';
 
 const ROLE = Symbol('easyeda-copilot-bridge-role');
 const INSTANCE_ID = Symbol('easyeda-copilot-easyeda-instance-id');
+const CLIENT_ID = Symbol('easyeda-copilot-proxy-client-id');
+/** Lease token for the owner process's own MCP client, which never uses a socket. */
+const SELF_LEASES = Symbol('easyeda-copilot-owner-leases');
 
 type RoleSocket = WebSocket & {
     [ROLE]?: SocketRole;
     [INSTANCE_ID]?: string;
+    [CLIENT_ID]?: string;
 };
+
+/** Approximate queue position, known only to the broker: requests already waiting for the same window. */
+function brokerQueueNote(ahead: number, fromOthers: number) {
+    if (ahead <= 0) return '';
+    return ` [broker: ${ahead} earlier request(s) to this EasyEDA instance were still pending when this one was sent; ${fromOthers} from other MCP clients]`;
+}
 
 function parseBody<T = Record<string, unknown>>(message: WsMessage): T {
     return message.body ? JSON.parse(message.body) as T : {} as T;
@@ -108,8 +152,9 @@ class OwnerBroker {
     private brokerOnly = false;
     private brokerIdleTimer?: ReturnType<typeof setTimeout>;
     private onBrokerIdle?: () => void;
+    private readonly leases = new PageLeaseTable();
 
-    constructor(private readonly server: WebSocketServer) {
+    constructor(private readonly server: WebSocketServer, private readonly selfClientId: string = randomUUID()) {
         this.server.on('connection', socket => this.handleConnection(socket as RoleSocket));
         this.staleTimer = setInterval(() => this.removeStaleEasyEdaClients(), 10_000);
     }
@@ -130,6 +175,7 @@ class OwnerBroker {
         }
         this.sockets.clear();
         this.easyEdaClients.clear();
+        this.leases.releaseToken(SELF_LEASES);
 
         await new Promise<void>(resolve => {
             try {
@@ -153,13 +199,98 @@ class OwnerBroker {
 
     enterBrokerOnlyMode(onIdle: () => void) {
         if (this.easyEdaClients.size === 0) return false;
+        // The owner's MCP client is gone; its leases must not outlive it while the broker keeps serving proxies.
+        this.leases.releaseToken(SELF_LEASES);
         this.brokerOnly = true;
         this.onBrokerIdle = onIdle;
         this.clearBrokerIdleTimer();
         return true;
     }
 
-    requestEasyEda(event: string, body: Record<string, unknown> = {}, timeoutMs = commandTimeoutMs(event), targetInstanceId?: string, signal?: AbortSignal) {
+    requestEasyEda(
+        event: string,
+        body: Record<string, unknown> = {},
+        timeoutMs = commandTimeoutMs(event),
+        targetInstanceId?: string,
+        signal?: AbortSignal,
+        clientId = this.selfClientId,
+    ) {
+        // Without leases (or for reads) this is the unchanged, synchronous send path.
+        if (MUTATING_EVENTS.has(event) && this.leases.size > 0) {
+            return this.guardedRequest(event, body, timeoutMs, targetInstanceId, signal, clientId);
+        }
+        return this.sendEasyEda(event, body, timeoutMs, targetInstanceId, signal, clientId);
+    }
+
+    /** Refuse a mutation of a document leased by another client before it reaches the editor queue. */
+    private async guardedRequest(
+        event: string,
+        body: Record<string, unknown>,
+        timeoutMs: number,
+        targetInstanceId: string | undefined,
+        signal: AbortSignal | undefined,
+        clientId: string,
+    ) {
+        signal?.throwIfAborted();
+        const instanceId = this.resolveEasyEdaClient(targetInstanceId).instanceId;
+        const scope = requestDocumentScope(event, body);
+        if (scope.kind === 'instance' || scope.kind === 'pinned') {
+            const lease = this.leases.blocking(instanceId, scope.kind === 'pinned' ? scope.documentUuid : undefined, clientId);
+            if (lease) throw PageLockedError.fromLease(lease);
+        } else if (scope.kind === 'active' && this.leases.blocking(instanceId, undefined, clientId)) {
+            // The command acts on the active tab. Ask which one, then pin it so a tab switch in between is rejected.
+            const startedAt = Date.now();
+            let documentUuid: unknown;
+            try {
+                const target = await this.sendEasyEda('get-command-target', {}, Math.min(timeoutMs, commandTimeoutMs('get-command-target')), instanceId, signal, clientId) as { documentUuid?: unknown } | undefined;
+                documentUuid = target?.documentUuid;
+            } catch (error) {
+                signal?.throwIfAborted();
+                throw new Error(`Mutation refused: another MCP client holds a page lease on this EasyEDA instance and the target document could not be resolved (${toError(error).message}).`);
+            }
+            if (typeof documentUuid !== 'string' || !documentUuid) {
+                throw new Error('Mutation refused: another MCP client holds a page lease on this EasyEDA instance and the target document could not be resolved.');
+            }
+            const lease = this.leases.blocking(instanceId, documentUuid, clientId);
+            if (lease) throw PageLockedError.fromLease(lease);
+            body = { ...body, __easyedaCopilotDocumentUuid: documentUuid };
+            timeoutMs = Math.max(1, timeoutMs - (Date.now() - startedAt));
+        }
+        return this.sendEasyEda(event, body, timeoutMs, instanceId, signal, clientId);
+    }
+
+    lockPage(request: PageLockRequest, holder: PageLeaseHolder, token: unknown = SELF_LEASES) {
+        if (typeof request.documentUuid !== 'string' || !request.documentUuid.trim()) throw new Error('document_uuid is required.');
+        if (typeof request.reason !== 'string') throw new Error('reason is required.');
+        // A named instance need not be connected right now: leases re-asserted after an owner election arrive before the editor reconnects.
+        const instanceId = request.instanceId || this.resolveEasyEdaClient(undefined).instanceId;
+        const lease = this.leases.lock({
+            instanceId,
+            documentUuid: request.documentUuid.trim(),
+            ttlMs: request.ttlMs,
+            reason: request.reason,
+            holder,
+            token,
+        });
+        return pageLeaseInfo(lease, Date.now(), holder.clientId);
+    }
+
+    unlockPage(target: { instanceId?: string; documentUuid?: string }, clientId = this.selfClientId) {
+        if (typeof target.documentUuid !== 'string' || !target.documentUuid) throw new Error('document_uuid is required.');
+        const instanceId = target.instanceId || this.resolveEasyEdaClient(undefined).instanceId;
+        return this.leases.unlock(instanceId, target.documentUuid, clientId);
+    }
+
+    listPageLocks(clientId = this.selfClientId) {
+        const now = Date.now();
+        return this.leases.list().map(lease => pageLeaseInfo(lease, now, clientId));
+    }
+
+    blockingLease(instanceId: string, documentUuid: string | undefined, clientId = this.selfClientId) {
+        return this.leases.blocking(instanceId, documentUuid, clientId);
+    }
+
+    private sendEasyEda(event: string, body: Record<string, unknown>, timeoutMs: number, targetInstanceId: string | undefined, signal: AbortSignal | undefined, clientId: string) {
         signal?.throwIfAborted();
         if (this.pendingEasyEdaRequests.size >= MAX_PENDING_REQUESTS) {
             throw new Error(`EasyEDA bridge has too many pending requests (${MAX_PENDING_REQUESTS}).`);
@@ -168,11 +299,18 @@ class OwnerBroker {
         const client = this.resolveEasyEdaClient(targetInstanceId);
         const id = randomUUID();
         const deadlineAt = Date.now() + timeoutMs;
+        let ahead = 0, aheadFromOthers = 0;
+        for (const pending of this.pendingEasyEdaRequests.values()) {
+            if (pending.targetInstanceId !== client.instanceId) continue;
+            ahead++;
+            if (pending.clientId !== clientId) aheadFromOthers++;
+        }
+        const queueNote = brokerQueueNote(ahead, aheadFromOthers);
 
         const response = new Promise<unknown>((resolve, reject) => {
             const timer = setTimeout(() => {
                 this.pendingEasyEdaRequests.delete(id);
-                reject(new Error(`Timeout waiting EasyEDA event: ${event}`));
+                reject(new Error(`Timeout waiting EasyEDA event: ${event}${queueNote}`));
             }, timeoutMs);
 
             this.pendingEasyEdaRequests.set(id, {
@@ -181,6 +319,8 @@ class OwnerBroker {
                 timer,
                 deadlineAt,
                 targetInstanceId: client.instanceId,
+                clientId,
+                queueNote,
             });
         });
 
@@ -233,10 +373,12 @@ class OwnerBroker {
             this.clearRoleTimer(socket);
             this.sockets.delete(socket);
             this.removeSocket(socket);
+            this.leases.releaseToken(socket);
         });
         socket.on('error', () => {
             this.clearRoleTimer(socket);
             this.removeSocket(socket);
+            this.leases.releaseToken(socket);
             socket.terminate();
         });
     }
@@ -266,10 +408,15 @@ class OwnerBroker {
                 return;
             }
             socket[ROLE] = 'proxy';
+            const hello = parseBody<{ clientId?: unknown }>(message);
+            // Older proxies send no client ID; each such connection is its own anonymous client.
+            socket[CLIENT_ID] ??= typeof hello.clientId === 'string' && hello.clientId.trim()
+                ? hello.clientId.trim().slice(0, 200)
+                : `anonymous-${randomUUID()}`;
             this.clearRoleTimer(socket);
             sendWs(socket, {
                 event: 'proxy:hello:result',
-                body: JSON.stringify({ ok: true }),
+                body: JSON.stringify({ ok: true, features: [PAGE_LEASE_FEATURE] }),
             });
             return;
         }
@@ -332,14 +479,21 @@ class OwnerBroker {
         });
     }
 
-    private handleProxyMessage(socket: WebSocket, message: WsMessage) {
+    private handleProxyMessage(socket: RoleSocket, message: WsMessage) {
         const body = parseBody<{
             id?: string;
             event?: string;
             body?: Record<string, unknown>;
             targetInstanceId?: string;
             timeoutMs?: number;
+            instanceId?: string;
+            documentUuid?: string;
+            ttlMs?: number;
+            reason?: string;
+            clientName?: string;
         }>(message);
+        const clientId = socket[CLIENT_ID] ?? `anonymous-${randomUUID()}`;
+        socket[CLIENT_ID] = clientId;
         const id = typeof body.id === 'string' ? body.id : undefined;
         if (!id) return;
 
@@ -362,6 +516,25 @@ class OwnerBroker {
 
         if (message.event === 'proxy:list-easyeda-instances') {
             reply(true, this.listEasyEdaInstances());
+            return;
+        }
+
+        if (message.event === 'proxy:lock-page' || message.event === 'proxy:unlock-page' || message.event === 'proxy:list-page-locks') {
+            try {
+                if (message.event === 'proxy:list-page-locks') reply(true, this.listPageLocks(clientId));
+                else if (message.event === 'proxy:unlock-page') reply(true, this.unlockPage(body, clientId));
+                else {
+                    const clientName = typeof body.clientName === 'string' && body.clientName.trim() ? body.clientName.trim().slice(0, 200) : undefined;
+                    reply(true, this.lockPage({
+                        instanceId: typeof body.instanceId === 'string' ? body.instanceId : '',
+                        documentUuid: typeof body.documentUuid === 'string' ? body.documentUuid : '',
+                        ttlMs: typeof body.ttlMs === 'number' ? body.ttlMs : NaN,
+                        reason: typeof body.reason === 'string' ? body.reason : '',
+                    }, { clientId, clientName }, socket));
+                }
+            } catch (error) {
+                reply(false, undefined, error);
+            }
             return;
         }
 
@@ -390,6 +563,7 @@ class OwnerBroker {
                     typeof body.timeoutMs === 'number' ? body.timeoutMs : undefined,
                     body.targetInstanceId,
                     controller.signal,
+                    clientId,
                 ).then(
                     result => reply(true, result),
                     error => reply(false, undefined, error),
@@ -414,7 +588,9 @@ class OwnerBroker {
         this.pendingEasyEdaRequests.delete(id);
 
         if (parsedBody.ok === false) {
-            pending.reject(new Error(parsedBody.error || `EasyEDA event failed: ${message.event}`));
+            const error = parsedBody.error || `EasyEDA event failed: ${message.event}`;
+            const note = pending.queueNote && /queue is full/i.test(error) ? pending.queueNote : '';
+            pending.reject(new Error(error + note));
             return;
         }
 
@@ -521,6 +697,7 @@ export class ProxyBridge {
     private awaitingPong = false;
     private missedPongs = 0;
     private disconnected = false;
+    private ownerFeatures: string[] = [];
     private handshake?: {
         resolve: () => void;
         reject: (reason: Error) => void;
@@ -533,7 +710,9 @@ export class ProxyBridge {
 
     constructor(
         private readonly url: string,
-        private readonly onDisconnected: () => void,
+        private readonly onDisconnected: () => void = () => undefined,
+        /** Stable identity of this client at the owner broker (page leases). */
+        readonly clientId: string = randomUUID(),
     ) { }
 
     async connect() {
@@ -573,7 +752,7 @@ export class ProxyBridge {
         const handshake = this.waitForHandshake();
         sendWs(socket, {
             event: 'proxy:hello',
-            body: JSON.stringify({ ok: true, protocolVersion: 1 }),
+            body: JSON.stringify({ ok: true, protocolVersion: 1, clientId: this.clientId }),
         });
         await handshake;
         if (!this.isConnected()) throw new Error('Bridge owner disconnected during handshake.');
@@ -595,6 +774,32 @@ export class ProxyBridge {
 
     listEasyEdaInstances(timeoutMs: number = TIMEOUT_POLICY.commandMs) {
         return this.requestOwner<EasyEdaInstance[]>('proxy:list-easyeda-instances', {}, timeoutMs);
+    }
+
+    /** Older owners silently drop unknown proxy events, so lease calls are sent only when advertised. */
+    supportsPageLeases() {
+        return this.ownerFeatures.includes(PAGE_LEASE_FEATURE);
+    }
+
+    lockPage(request: PageLockRequest, timeoutMs: number = TIMEOUT_POLICY.commandMs) {
+        this.assertPageLeases();
+        return this.requestOwner<PageLeaseInfo>('proxy:lock-page', { ...request }, timeoutMs);
+    }
+
+    unlockPage(target: { instanceId: string; documentUuid: string }, timeoutMs: number = TIMEOUT_POLICY.commandMs) {
+        this.assertPageLeases();
+        return this.requestOwner<{ released: boolean }>('proxy:unlock-page', { ...target }, timeoutMs);
+    }
+
+    listPageLocks(timeoutMs: number = TIMEOUT_POLICY.commandMs) {
+        this.assertPageLeases();
+        return this.requestOwner<PageLeaseInfo[]>('proxy:list-page-locks', {}, timeoutMs);
+    }
+
+    private assertPageLeases() {
+        if (!this.supportsPageLeases()) {
+            throw new Error('Page leases are unavailable: the EasyEDA bridge owner is an older EasyEDA Copilot MCP process. Restart all MCP clients on the same version to use lock_page.');
+        }
     }
 
     requestEasyEda(event: string, body: Record<string, unknown> = {}, timeoutMs = commandTimeoutMs(event), targetInstanceId?: string, signal?: AbortSignal) {
@@ -658,7 +863,8 @@ export class ProxyBridge {
     private handleMessage(message: WsMessage) {
         if (message.event === 'connected') return;
         if (message.event === 'proxy:hello:result') {
-            const body = parseBody<{ ok?: boolean }>(message);
+            const body = parseBody<{ ok?: boolean; features?: unknown }>(message);
+            this.ownerFeatures = Array.isArray(body.features) ? body.features.filter((item): item is string => typeof item === 'string') : [];
             if (body.ok === true) this.resolveHandshake();
             else this.rejectHandshake('Bridge owner rejected proxy handshake.');
             return;
@@ -676,7 +882,7 @@ export class ProxyBridge {
         this.pendingProxyRequests.delete(id);
 
         if (body.ok === false) {
-            pending.reject(new Error(body.error || 'Bridge owner request failed.'));
+            pending.reject(asPageLockedError(body.error) ?? new Error(body.error || 'Bridge owner request failed.'));
             return;
         }
 
@@ -777,14 +983,89 @@ class MeshBridge implements Bridge {
     private owner?: OwnerBroker;
     private proxy?: ProxyBridge;
     private selectedEasyEdaInstanceId?: string;
+    private pinnedDocumentUuid?: string;
     private recovering = false;
     private closed = false;
     private recoveryTimer?: ReturnType<typeof setTimeout>;
+    /** Per process, never module-wide: several bridges in one process are distinct clients. */
+    private readonly clientId = randomUUID();
+    /** Leases this process holds, re-asserted at a newly elected owner. */
+    private readonly ownLeases = new Map<string, PageLockRequest & { expiresAt: number }>();
 
     constructor(
         private readonly host: string,
         private readonly port: number,
     ) { }
+
+    getClientId() { return this.clientId; }
+
+    async lockPage(request: PageLockRequest) {
+        let lease: PageLeaseInfo;
+        if (this.owner) lease = this.owner.lockPage(request, { clientId: this.clientId, clientName: request.clientName });
+        else if (this.proxy) lease = await this.proxy.lockPage(request);
+        else throw new Error('EasyEDA bridge is not ready yet.');
+        this.ownLeases.set(pageLeaseKey(lease.instance_id, lease.document_uuid), {
+            ...request,
+            instanceId: lease.instance_id,
+            documentUuid: lease.document_uuid,
+            expiresAt: Date.parse(lease.expires_at),
+        });
+        return lease;
+    }
+
+    async unlockPage(target: { instanceId: string; documentUuid: string }) {
+        const result = this.owner
+            ? this.owner.unlockPage(target, this.clientId)
+            : this.proxy ? await this.proxy.unlockPage(target) : undefined;
+        if (!result) throw new Error('EasyEDA bridge is not ready yet.');
+        this.ownLeases.delete(pageLeaseKey(target.instanceId, target.documentUuid));
+        return result;
+    }
+
+    async listPageLocks() {
+        if (this.owner) return this.owner.listPageLocks(this.clientId);
+        if (this.proxy) return this.proxy.listPageLocks();
+        return [];
+    }
+
+    async assertDocumentWritable(target: { instanceId: string; documentUuid?: string }, options: { instanceWide?: boolean } = {}) {
+        const documentUuid = options.instanceWide ? undefined : target.documentUuid;
+        if (!options.instanceWide && !documentUuid) return;
+        if (this.owner) {
+            const lease = this.owner.blockingLease(target.instanceId, documentUuid, this.clientId);
+            if (lease) throw PageLockedError.fromLease(lease);
+            return;
+        }
+        if (!this.proxy?.supportsPageLeases()) return;
+        let leases: PageLeaseInfo[];
+        try {
+            leases = await this.proxy.listPageLocks(RECOVERY_PROBE_TIMEOUT_MS);
+        } catch {
+            return; // Advisory pre-check only; the owner still enforces at the mutating event.
+        }
+        const blocking = leases.find(lease => !lease.mine && lease.instance_id === target.instanceId
+            && (documentUuid === undefined || lease.document_uuid === documentUuid));
+        if (blocking) throw PageLockedError.fromLease(leaseFromInfo(blocking));
+    }
+
+    /** Re-take this process's unexpired leases after an owner election (best effort; a conflict drops the local record). */
+    private reassertOwnLeases() {
+        const now = Date.now();
+        for (const [key, lease] of this.ownLeases) {
+            const ttlMs = lease.expiresAt - now;
+            if (ttlMs <= 0) {
+                this.ownLeases.delete(key);
+                continue;
+            }
+            const request = { ...lease, ttlMs };
+            if (this.owner) {
+                try { this.owner.lockPage(request, { clientId: this.clientId, clientName: lease.clientName }); }
+                catch { this.ownLeases.delete(key); }
+            } else if (this.proxy?.supportsPageLeases()) {
+                this.proxy.lockPage(request).catch(() => this.ownLeases.delete(key));
+            }
+        }
+    }
 
     async start() {
         this.closed = false;
@@ -793,6 +1074,7 @@ class MeshBridge implements Bridge {
 
     async close() {
         this.closed = true;
+        this.ownLeases.clear();
         if (this.recoveryTimer) clearTimeout(this.recoveryTimer);
         this.recoveryTimer = undefined;
 
@@ -808,17 +1090,19 @@ class MeshBridge implements Bridge {
         const owner = this.owner;
         if (this.closed || !owner) return false;
 
-        return owner.enterBrokerOnlyMode(() => {
+        const brokerOnly = owner.enterBrokerOnlyMode(() => {
             if (this.closed || this.owner !== owner) return;
             this.close().catch(() => undefined);
         });
+        if (brokerOnly) this.ownLeases.clear();
+        return brokerOnly;
     }
 
     async requestEasyEda(event: string, body: Record<string, unknown> = {}, timeoutMs = commandTimeoutMs(event), signal = currentSignal()) {
         signal?.throwIfAborted();
         const target = currentTarget();
         const instanceId = target?.instanceId ?? this.selectedEasyEdaInstanceId;
-        if (target?.documentUuid) body = { ...body, __easyedaCopilotDocumentUuid: target.documentUuid };
+        body = documentRequestBody(body, target);
         await abortable(this.waitForRecoverableConnection(signal, instanceId), signal);
         signal?.throwIfAborted();
 
@@ -873,11 +1157,17 @@ class MeshBridge implements Bridge {
         const instances = await this.listEasyEdaInstances();
         const instance = instances.find(item => item.instanceId === instanceId);
         if (!instance) throw new Error(`EasyEDA instance is not connected: ${instanceId}`);
+        // A document pin belongs to the project in the previously selected window.
+        if (this.selectedEasyEdaInstanceId !== instanceId) this.pinnedDocumentUuid = undefined;
         this.selectedEasyEdaInstanceId = instanceId;
         return instance;
     }
 
     getSelectedEasyEdaInstanceId() { return this.selectedEasyEdaInstanceId; }
+
+    pinDocument(documentUuid: string | null) { this.pinnedDocumentUuid = documentUuid ?? undefined; }
+
+    getPinnedDocumentUuid() { return this.pinnedDocumentUuid; }
 
     async getSelectedEasyEdaInstance() {
         if (!this.selectedEasyEdaInstanceId) return undefined;
@@ -958,7 +1248,8 @@ class MeshBridge implements Bridge {
             return;
         }
 
-        this.owner = new OwnerBroker(server);
+        this.owner = new OwnerBroker(server, this.clientId);
+        this.reassertOwnLeases();
     }
 
     private async tryBecomeProxy() {
@@ -970,7 +1261,7 @@ class MeshBridge implements Bridge {
             if (this.proxy === proxy) this.proxy = undefined;
             if (this.closed) return;
             this.becomeOwnerOrProxy(true).catch(() => undefined);
-        });
+        }, this.clientId);
 
         try {
             await proxy.connect();
@@ -979,6 +1270,7 @@ class MeshBridge implements Bridge {
                 return;
             }
             this.proxy = proxy;
+            this.reassertOwnLeases();
         } catch {
             proxy.close();
             if (this.closed || this.recoveryTimer) return;

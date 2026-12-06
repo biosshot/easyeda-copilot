@@ -8,7 +8,8 @@ import type {
     ExplainPcbWire,
 } from "@copilot/shared/types/pcb/explain";
 import { RawPcb, RawPcbArc, RawPcbComponent, RawPcbPad, RawPcbPolygon, RawPcbTrack } from "@copilot/shared/types/pcb/raw";
-import { checkPcbNetDrc } from "./drc";
+import { netDrc } from "./drc";
+import { DRC_DEFAULT_WAIT_MS, drcRuns } from "./drc-runs";
 import { PcbLayerName } from "@copilot/shared/types/pcb/shared";
 import { milToMm, mmToMil, round, safeString, VERSION_EDASYEDA } from "./utils";
 import { easyEdaPointToPlacement, easyEdaRotationToPlacement } from "./pcb-existing-placement";
@@ -132,7 +133,7 @@ function readNumber(source: TPCB_PolygonSourceArray, index: number) {
     return typeof value === "number" ? value : undefined;
 }
 
-function polygonSourceToPoints(source: TPCB_PolygonSourceArray) {
+export function polygonSourceToPoints(source: TPCB_PolygonSourceArray) {
     const points: RawPoint[] = [];
     let index = 0;
 
@@ -284,8 +285,10 @@ async function readComponents() {
             designator,
             value: getComponentValue(component),
             footprint: safeString(component.getState_Footprint()?.name),
-            x: round(milToMm(component.getState_X()), 10),
-            y: round(milToMm(component.getState_Y()), 10),
+            x: round(milToMm(component.getState_X())),
+            y: round(milToMm(component.getState_Y())),
+            ...finiteField('rotate', component.getState_Rotation()),
+            ...(safeString(component.getState_PrimitiveId()) ? { primitive_id: component.getState_PrimitiveId() } : {}),
             layer: layerToSide(component.getState_Layer()) ?? 'TOP',
             pads: [...membership.values()],
         });
@@ -300,6 +303,10 @@ async function readComponents() {
             x: milToMm(pad.getState_X()), y: milToMm(pad.getState_Y()) });
     }
     return { rawComponents, standalonePads };
+}
+
+function finiteField<K extends string>(key: K, value: unknown): Partial<Record<K, number>> {
+    return typeof value === 'number' && Number.isFinite(value) ? { [key]: value } as Record<K, number> : {};
 }
 
 async function readBoardPolygon(polylines?: IPCB_PrimitivePolyline[]) {
@@ -556,7 +563,7 @@ export async function getPcb(): Promise<ExplainPCB> {
     };
 }
 
-export async function inspectNet(netName: string, drcLimit: number): Promise<InspectPcbNet> {
+export async function inspectNet(netName: string, drcLimit: number, drcWaitMs = DRC_DEFAULT_WAIT_MS, runs = drcRuns): Promise<InspectPcbNet> {
     if (VERSION_EDASYEDA[0] < 3) throw new Error(`EasyEda version required >= 3, current ${VERSION_EDASYEDA[0]}`);
     const document = await eda.dmt_SelectControl.getCurrentDocumentInfo();
     if (!document?.uuid || document.documentType !== EDMT_EditorDocumentType.PCB) throw new Error('Open the target PCB document first');
@@ -568,11 +575,21 @@ export async function inspectNet(netName: string, drcLimit: number): Promise<Ins
     ])];
     const copper = pcb.wires?.find(wire => wire.net === netName);
     const polygons = pcb.polygons?.filter(polygon => polygon.net === netName) ?? [];
-    const drc = await checkPcbNetDrc(netName, drcLimit);
+    // Shares check_pcb_drc's run; a DRC that is still going or hung does not fail the geometry summary.
+    const run = await runs.collect(document.uuid, drcWaitMs);
+    const drc: InspectPcbNet['drc'] = run.status === 'done' ? {
+        ...netDrc(run.raw, netName, drcLimit),
+        // Same markers as check_pcb_drc: a run started before this call may predate recent edits.
+        ...(run.started_by_earlier_call ? { started_by_earlier_call: true as const } : {}),
+        ...(run.warning ? { warning: run.warning } : {}),
+    }
+        : run.status === 'running'
+            ? { status: run.status, started_at: run.started_at, elapsed_ms: run.elapsed_ms, hint: run.hint }
+            : { status: run.status, started_at: run.started_at, elapsed_ms: run.elapsed_ms, reason: run.reason, hint: run.hint };
     const current = await eda.dmt_SelectControl.getCurrentDocumentInfo();
     if (current?.uuid !== document.uuid) throw new Error('Active PCB changed during inspection; open the target PCB and retry');
     return {
-        net: netName, found: Boolean(pads.length || copper || polygons.length || drc.violation_count),
+        net: netName, found: Boolean(pads.length || copper || polygons.length || ('violation_count' in drc && drc.violation_count)),
         pads, layer: copper?.layer ?? [], length: copper?.length ?? 0, vias: copper?.vias ?? 0,
         width: copper?.width ?? null, segments: copper?.segments ?? 0, bbox: copper?.bbox, polygons, drc,
     };
@@ -607,7 +624,36 @@ export async function inspectComponent(pcb: ExplainPCB, designator: string, radi
 
     return {
         ...target,
+        ...(target.primitive_id ? await readComponentPose(target.primitive_id) : {}),
         nearest_components: nearest,
+    };
+}
+
+/** Pose details read for one component only, so get_current_pcb stays cheap. Each part degrades to absent. */
+async function readComponentPose(primitiveId: string): Promise<Pick<ExplainPcbComponent, 'bbox' | 'pad_positions'>> {
+    // try/await rather than .catch: an editor without one of these methods throws synchronously.
+    const attempt = async <T>(read: () => T | Promise<T>): Promise<T | undefined> => {
+        try {
+            return await read();
+        } catch {
+            return undefined;
+        }
+    };
+    const box = await attempt(() => eda.pcb_Primitive.getPrimitivesBBox([primitiveId]));
+    const bbox = box ? await attempt(() => toExplainBox(box)) : undefined;
+    const pins = await attempt(() => eda.pcb_PrimitiveComponent.getAllPinsByPrimitiveId(primitiveId));
+    // Read straight from the pins: the membership list dedupes by number and net.
+    const padPositions = pins?.length ? await attempt(() => pins.map(pin => ({
+        pad: safeString(pin.getState_PadNumber()) ?? '',
+        x: milToMm(pin.getState_X()),
+        y: milToMm(pin.getState_Y()),
+        ...(safeString(pin.getState_Net()) ? { net: safeString(pin.getState_Net()) } : {}),
+        layer: rawLayerName(pin.getState_Layer()),
+        ...finiteField('rotation', pin.getState_Rotation()),
+    }))) : undefined;
+    return {
+        ...(bbox ? { bbox } : {}),
+        ...(padPositions ? { pad_positions: padPositions } : {}),
     };
 }
 
@@ -688,7 +734,7 @@ function convertSourceArray(source: TPCB_PolygonSourceArray, coordConv: (v: numb
     return out;
 }
 
-function rawSourcesFromComplex(
+export function rawSourcesFromComplex(
     complex: TPCB_PolygonSourceArray | Array<TPCB_PolygonSourceArray>,
     coordConv: (v: number) => number,
 ): (number | string)[][] {
@@ -722,10 +768,12 @@ function readRawPad(p: IPCB_PrimitivePad, routing: boolean, component?: string):
         layer: rawLayerName(p.getState_Layer()),
         shape: rawPadShape(p.getState_Pad()),
         rotation: previewRotationRadians(p.getState_Rotation(), VERSION_EDASYEDA),
+        // pcb_PrimitivePad.getAll() reads hole sizes and offsets in mil, like the pad shape. (The pads that
+        // pcb_PrimitiveComponent.getAllPinsByPrimitiveId returns read hole sizes in 10-mil units instead.)
         hole: p.getState_Hole() ? {
             data: p.getState_Hole()!.map(v => typeof v === 'number' ? milToMm(v) : v),
-            offsetX: toMmCopperGrid(p.getState_HoleOffsetX()),
-            offsetY: toMmCopperGrid(p.getState_HoleOffsetY()),
+            offsetX: milToMm(p.getState_HoleOffsetX()),
+            offsetY: milToMm(p.getState_HoleOffsetY()),
             rotation: previewRotationRadians(p.getState_HoleRotation(), VERSION_EDASYEDA),
         } : undefined
     };
@@ -747,7 +795,9 @@ export async function getPcbRaw(routing = false): Promise<RawPcb> {
     const read = <T>(promise: Promise<T[]>): Promise<T[]> => routing ? promise : promise.catch(() => []);
     const polylines = await read(eda.pcb_PrimitivePolyline.getAll());
     const boardPolygon = await readBoardPolygon(polylines);
-    if (!boardPolygon) throw new Error('Board outline is missing.')
+    // A PCB without an outline (for example a module still being placed) is still drawn: the
+    // preview then frames on all copper and parts. The routing export needs the outline.
+    if (!boardPolygon && routing) throw new Error('Board outline is missing.')
 
     const components: RawPcbComponent[] = []
     const padOwnerByPrimitiveId = new Map<string, string>();

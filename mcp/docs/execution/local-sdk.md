@@ -73,7 +73,7 @@ For portable scripts, import using `await import(pathToFileURL(resolve(process.e
 
 `connect()` selects the only connected instance or fails if selection is ambiguous. Use `listInstances()` to obtain actual IDs. Omitting `documentUuid` binds the session to the current document. Passing a UUID verifies it is active; it does not open it. Open the intended document first. `documentUuid: null` explicitly permits switching documents, useful for document-management scripts.
 
-In Node.js, `connect()` opens one checkpoint scope automatically and names it after the entry `.js`/`.mjs` file. Every SDK call on that session reuses the same baseline until `session.close()`, so generated scripts do not need to remember `checkpointScope()`. Set `checkpointScope: 'Custom name'` to override its history label, or `checkpointScope: false` to opt into the old checkpoint-per-request behavior. A document-switching session (`documentUuid: null`) cannot have a single document baseline and therefore does not open an automatic scope. Existing explicit `checkpointScope()` wrappers reuse the automatic baseline for compatibility.
+In Node.js, `connect()` opens one checkpoint scope automatically and names it after the entry `.js`/`.mjs` file. Every SDK call on that session reuses the same baseline until `session.close()`, so generated scripts do not need to remember `checkpointScope()`. Set `checkpointScope: 'Custom name'` to override its history label, or `checkpointScope: false` to opt out: each request then gets its own automatic baseline, which is reused only while the document is unchanged. A document-switching session (`documentUuid: null`) cannot have a single document baseline and therefore does not open an automatic scope. Existing explicit `checkpointScope()` wrappers reuse the automatic baseline for compatibility.
 
 The default broker is `ws://127.0.0.1:8787`; `EASYEDA_COPILOT_MCP_WS_HOST` and `EASYEDA_COPILOT_MCP_WS_PORT` override it. `connect({url, timeoutMs})` also accepts an explicit URL and execution timeout. The SDK never becomes broker owner or reconnects automatically.
 
@@ -152,6 +152,8 @@ const result = await session.executeJs({
 // Or: await session.executeJs({code: 'return inputs.name', inputs: {name: 'board'}})
 ```
 
+An `input_files` value can also be a bare absolute path string. The tool's `encoding: "json"` is not available here; read and parse the file locally and pass the value to `session.eval` instead.
+
 The script sees the native `eda` and string `inputs` exactly as an ordinary `execute_js` body does. This direct SDK method returns decoded data, not `{checkpoint,result,artifacts}`. Legacy binary results become a local Blob because the original execute-js wire format retains MIME and bytes, not the original binary class. The MCP tool itself still returns its existing envelope and saves binary/large results to artifacts.
 
 `session.eval(code, inputs)` combines a native JavaScript body with the richer proxy codec. It accepts local data, binary objects and remote references, and returns the corresponding decoded values:
@@ -171,9 +173,11 @@ Use one session for a bounded phase and always close it in `finally` or an async
 
 Changing the active document invalidates a bound session. References do not survive closing, expiration or editor reload. After a document save/close/reopen or external state replacement, reconnect and obtain fresh objects; document UUID checks are not revision tracking and do not lock the editor.
 
-In Node.js, the automatic file-level scope makes every underlying `execute-js`, including reads and session housekeeping, reuse one baseline. With `checkpointScope: false`, or in Python outside an explicit scope, every execution creates a checkpoint. Keep `scope.checkpointId` / `scope.checkpoint_id` or the edit's `session.lastCheckpoint` / `session.last_checkpoint`.
+In Node.js, the automatic file-level scope makes every underlying `execute-js`, including reads and session housekeeping, reuse one baseline. With `checkpointScope: false`, or in Python outside an explicit scope, each execution gets its own automatic baseline like `execute_js`: a new checkpoint when the document changed since the newest stored one, otherwise that same checkpoint ID again (see [execution](instructions.md#input-and-execution-contract)). Keep `scope.checkpointId` / `scope.checkpoint_id` or the edit's `session.lastCheckpoint` / `session.last_checkpoint`.
 
 `SdkError` includes the checkpoint when available, `failedIndex` (`failed_index`) for a grouped call, and `outcomeUnknown` (`outcome_unknown`) for transport failures. A timeout/disconnect closes the SDK connection but does not cancel JavaScript already running in EasyEDA. Do not automatically retry a mutation or restore while its outcome is unknown; follow [execution recovery](instructions.md#errors-and-timeout). Other MCP connections and the broker remain running.
+
+Every SDK call, reads included, is an `execute-js` request, so [page leases](../operations.md#page-leases-several-agents) apply to the whole session. While another agent leases the session's document, every call is refused with `SdkError` whose message is the `page_locked` JSON; nothing ran and the session stays usable. An agent that leases a page with `lock_page` must pass its own lease identity to its scripts: `connect({ clientId })` in Node.js or `connect(client_id=...)` in Python, using `lease.locked_by.client_id` from the `lock_page` result. Without it, the session is a separate client and its own agent's lease refuses it.
 
 In Python, cancelling one waiter on a shared proxy expression leaves that expression running for its other waiters. Cancelling a whole `eval`/`execute_js` RPC closes its transport worker to avoid waiting forever on an unread large response; code already sent to EasyEDA can still finish. Invalid local input is rejected before dispatch and does not disconnect the session. `close()` is idempotent even when called concurrently and drains already accepted proxy calls, including binary argument encoding.
 

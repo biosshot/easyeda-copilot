@@ -111,3 +111,13 @@ export const findPin = async (designator: string, pin_: { num: number | string, 
 
     return { pin: pin, isExternal, component, pins };
 };
+/** System-library device for an LCSC number, or null; read-only (lib_Device.getByLcscIds). */
+export async function lcscDevice(code: unknown) {
+    if (typeof code !== 'string' || !/^C\d+$/i.test(code)) throw new Error('lcsc must look like "C25744".');
+    const lcsc = code.toUpperCase();
+    const list = (await eda.lib_Device.getByLcscIds([lcsc])) ?? [];
+    const items = (Array.isArray(list) ? list : [list]) as Array<{ uuid?: string; libraryUuid?: string; name?: string; supplierId?: string }>;
+    const device = items.find(d => d?.supplierId === lcsc) ?? (items.length === 1 ? items[0] : undefined);
+    if (!device?.uuid) return null;
+    return { uuid: device.uuid, libraryUuid: device.libraryUuid ?? '', name: device.name, supplierId: device.supplierId ?? lcsc };
+}

@@ -2,7 +2,8 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp";
 import * as z from 'zod/v4';
 import { Bridge } from "../bridge";
 import { textResult } from "../utils/tool-result";
-import { toolHandler } from './handler';
+import { documentToolHandler, toolHandler } from './handler';
+import { documentUuidInput } from '../operations/document-target';
 
 export function registerCheckpointTools(server: McpServer, bridge: Bridge) {
     server.registerTool(
@@ -30,9 +31,10 @@ export function registerCheckpointTools(server: McpServer, bridge: Bridge) {
             annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: false },
             inputSchema: z.object({
                 name: z.string().trim().max(200).optional(),
+                document_uuid: documentUuidInput(),
             }),
         },
-        toolHandler(bridge, async ({ name }) => {
+        documentToolHandler(bridge, async ({ name }) => {
             const result = await bridge.requestEasyEda('checkpoint-save', { name });
             return textResult(result);
         }),
@@ -42,13 +44,15 @@ export function registerCheckpointTools(server: McpServer, bridge: Bridge) {
         'restore_checkpoint_for_current_page',
         {
             title: 'Restore EasyEDA Checkpoint',
-            description: 'Restore one checkpoint by id in EasyEDA. The document is read back and compared with the checkpoint; restored is true only when they match, otherwise verification.difference counts the differing records by type.',
+            description: 'Restore one checkpoint by id in EasyEDA. The document is read back and compared with the checkpoint; restored is true only when they match, otherwise verification.difference counts the differing records by type. On a PCB, region rule fields the restore lost are written back from the region rules saved with the checkpoint (region_rules_reapplied), and restore_mismatch names the differing records. region_rules_warning means EasyEDA can still drop the region rule assignments of the PCB at the next save even though they read back now: check them after saving. This explicit restore overwrites every later change on that page, including other people\'s; use it after an automatic rollback was refused (ROLLBACK_REFUSED) only once those changes may be discarded.',
             annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+            // Strict: a misspelt key (checkpoint_id) would otherwise be dropped and the newest checkpoint restored.
             inputSchema: z.object({
-                id: z.string().optional(),
-            }),
+                id: z.string().optional().describe('Checkpoint id from list_checkpoints. Without it, the newest checkpoint of the page is restored.'),
+                document_uuid: documentUuidInput('document the checkpoint belongs to'),
+            }).strict(),
         },
-        toolHandler(bridge, async ({ id }) => {
+        documentToolHandler(bridge, async ({ id }) => {
             const result = await bridge.requestEasyEda('checkpoint-restore', { checkpointId: id });
             return textResult(result);
         }),

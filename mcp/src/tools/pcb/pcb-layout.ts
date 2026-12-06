@@ -17,6 +17,7 @@ import type { ExplainCircuit } from '@copilot/shared/types/circuit';
 import { managedMutationHandler, targetedToolHandler, toolHandler } from '../handler';
 import { getEdaApiOptions } from '../../utils/eda-api-options';
 import { readPcbLayoutInput, type PlacementOrigin } from './pcb-layout-input';
+import { componentSizeGaps, formatComponentSizeGaps } from './component-size-gaps';
 
 type MakePcbLayoutResponse = {
     content?: string;
@@ -318,7 +319,7 @@ export function registerPcbLayoutTools(server: McpServer, bridge: Bridge) {
         'get_pcb_component_sizes',
         {
             title: 'Get PCB Component Sizes',
-            description: `Return resolved PCB footprint sizes in millimeters for selected current schematic components. Use before choosing compact board dimensions. For PCB layout docs, read the local docs folder: ${SKILL_DOC_PATH}`,
+            description: `Return resolved PCB footprint sizes in millimeters for selected current schematic components. Use before choosing compact board dimensions. Components whose footprint cannot be fetched are listed as unresolved, and unknown designators as not_in_schematic; size those with inspect_component on the PCB. For PCB layout docs, read the local docs folder: ${SKILL_DOC_PATH}`,
             annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
             inputSchema: z.object({
                 designators: z.array(z.string()).nullable().optional(),
@@ -335,8 +336,10 @@ export function registerPcbLayoutTools(server: McpServer, bridge: Bridge) {
                 designators,
                 includeAll,
             }, apiOptions) as PcbComponentSizesResponse;
-
-            return textResult(result.content ?? result.error ?? result);
+            if (result.content === undefined) return textResult(result.error ?? result);
+            // The backend drops components whose footprint cannot be fetched without saying so.
+            const gaps = formatComponentSizeGaps(componentSizeGaps(circuit, { designators, includeAll }, result.report));
+            return textResult([result.content, ...gaps].join('\n'));
         }),
     );
 

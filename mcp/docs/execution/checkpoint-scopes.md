@@ -13,7 +13,8 @@ body is entered. Python ordinary calls remain compatible; Node.js must pass
 Node.js `connect()` opens this scope automatically for the lifetime of the session,
 using the entry script filename as its history label. Explicit scope wrappers reuse
 that baseline, so older generated scripts remain valid. Pass `checkpointScope: false`
-to `connect()` only when checkpoint-per-request behavior is intentional. Python keeps
+to `connect()` only when a baseline per request is intentional (as with `execute_js`,
+it is reused while the document stays unchanged). Python keeps
 the explicit context-manager API shown below.
 
 ## Python

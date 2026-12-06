@@ -5,12 +5,16 @@ import { registerCheckpointTools } from './tools/checkpoint';
 import { registerCircuitTools } from './tools/circuit';
 import { registerSchematicGroupTools } from './tools/schematic-groups';
 import { registerDesignatorTools } from './tools/designators';
+import { registerEditSchematicTools } from './tools/edit-schematic';
+import { registerEditPcbTools } from './tools/edit-pcb';
 import { registerDocsTools } from './tools/docs';
 import { registerDrcTools } from './tools/drc';
 import { registerEasyEdaInstancesTools } from './tools/easyeda-instances';
+import { registerDocumentPinTools } from './tools/document-pin';
 import { registerOperationTools } from './tools/operations';
 import { registerProjectTools } from './tools/projects';
 import { registerExecuteJsTools } from './tools/execute-js';
+import { registerPageLockTools } from './tools/page-locks';
 import { DOCS_DIR, MCP_VERSION, SKILL_DOC_PATH } from './utils/dirs';
 
 const SKILL_DOC_URI = 'easyeda-copilot-mcp://local-docs/SKILL.md';
@@ -70,12 +74,16 @@ export function createServer(bridge: Bridge) {
     registerCircuitTools(server, bridge);
     registerSchematicGroupTools(server, bridge);
     registerDesignatorTools(server, bridge);
+    registerEditSchematicTools(server, bridge);
+    registerEditPcbTools(server, bridge);
     registerDocsTools(server, bridge);
     registerDrcTools(server, bridge);
     registerEasyEdaInstancesTools(server, bridge);
+    registerDocumentPinTools(server, bridge);
     registerOperationTools(server, bridge);
     registerProjectTools(server, bridge);
     registerExecuteJsTools(server, bridge);
+    registerPageLockTools(server, bridge);
 
     return server;
 }

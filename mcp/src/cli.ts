@@ -87,8 +87,13 @@ async function serve(id: string) {
     const startedAt = new Date().toISOString();
     const sockets = new Set<ReturnType<typeof createConnection>>();
 
-    const shutdown = async () => {
-        if (stopping) return;
+    /** `force` (a signal) also ends a daemon that `stop` left serving as broker for other MCP processes. */
+    const shutdown = async (force = false) => {
+        if (stopping) {
+            if (!force) return;
+            await bridge.close().catch(() => undefined);
+            process.exit(0);
+        }
         stopping = true;
         listener.close();
         await unlink(statePath(id)).catch(() => undefined);
@@ -99,7 +104,8 @@ async function serve(id: string) {
             await client.close();
             await server.close();
             // Preserve the existing broker lifecycle if other MCP processes depend on this owner.
-            if (!bridge.enterBrokerOnlyMode()) await bridge.close();
+            // A signal closes it anyway, like the stdio server does; a proxy takes the port over.
+            if (force || !bridge.enterBrokerOnlyMode()) await bridge.close();
         } finally {
             for (const socket of sockets) socket.destroy();
             clearTimeout(deadline);
@@ -195,8 +201,8 @@ async function serve(id: string) {
         await chmod(endpoint(id), 0o600);
     }
     await writeFile(statePath(id), JSON.stringify({ ...meta, pid: process.pid, ready: true }), { mode: 0o600 });
-    process.once('SIGINT', () => void shutdown().catch(console.error));
-    process.once('SIGTERM', () => void shutdown().catch(console.error));
+    process.on('SIGINT', () => void shutdown(true).catch(console.error));
+    process.on('SIGTERM', () => void shutdown(true).catch(console.error));
 }
 
 async function start() {

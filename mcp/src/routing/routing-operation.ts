@@ -14,6 +14,7 @@ import type { Bridge } from '../bridge';
 import { operationManager, type OperationContext } from '../operations/manager';
 import { TEMP_DIR } from '../utils/dirs';
 import { readRoutingProgress } from './routing-progress';
+import { auditRoutedCopper, ruleViolationMessage } from './routing-rule-audit';
 import {
     easyEdaPadHoleCaptureDiagnostics,
     importEasyEdaAutorouteJson,
@@ -70,10 +71,36 @@ export function routingResultBlocksApplication(result: Pick<RoutingResult, 'stat
     return result.status === 'error';
 }
 
+/** A result list capped like the diagnostics, with `<key>_omitted` for the rest; nothing when empty. */
+/** `copper.cleared`: primitives the clearRouting cleanup deleted per item, as the extension reports them. */
+export function clearedCopper(value: unknown): { cleared?: Partial<Record<'tracks' | 'vias' | 'zones', number>> } {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+    const cleared: Partial<Record<'tracks' | 'vias' | 'zones', number>> = {};
+    for (const key of ['tracks', 'vias', 'zones'] as const) {
+        const count = (value as Record<string, unknown>)[key];
+        if (typeof count === 'number' && Number.isFinite(count) && count >= 0) cleared[key] = count;
+    }
+    return Object.keys(cleared).length ? { cleared } : {};
+}
+
+export function boundedList<T>(key: string, items: readonly T[], limit = ROUTING_DIAGNOSTIC_LIMIT): Record<string, T[] | number> {
+    if (!items.length) return {};
+    return {
+        [key]: items.slice(0, limit),
+        ...(items.length > limit ? { [`${key}_omitted`]: items.length - limit } : {}),
+    };
+}
+
+export type RunPcbRouterDslOptions = {
+    /** Apply routed copper even when it breaks the effective layer, width or via rules. */
+    applyRuleViolations?: boolean;
+};
+
 async function executeRoutingOperation(
     bridge: Bridge,
     dslFile: string,
     context: OperationContext,
+    options: RunPcbRouterDslOptions = {},
 ) {
     const artifactsDirectory = join(TEMP_DIR, 'copilot-router', context.id.replace(':', '-'));
     context.setProgressReader(() => readRoutingProgress(join(artifactsDirectory, 'krt')));
@@ -151,6 +178,13 @@ async function executeRoutingOperation(
         throw new Error(diagnosticsMessage(routingErrors) || 'PCB router DSL failed.');
     }
 
+    // Refuse rule-violating copper before anything is written. The router keeps
+    // such a board as a 'partial' candidate and only reports it as diagnostics.
+    const ruleAudit = auditRoutedCopper(result, [imported.board.copper.fixed, imported.board.copper.editable]);
+    if (ruleAudit.violations.length && !options.applyRuleViolations) {
+        throw new Error(ruleViolationMessage(ruleAudit, artifactsDirectory));
+    }
+
     context.setStage('preparing_application');
     const translatedApplication = routingResultToEasyEdaApplication(result);
     const unsupported = adapterErrors(result, translatedApplication.diagnostics);
@@ -185,6 +219,8 @@ async function executeRoutingOperation(
         const applied = record(await bridge.requestEasyEda('apply-routing-result', {
             operationId: context.id,
             application,
+            // DRC rows naming these nets are listed in the result's drc_summary.
+            scopeNets: [...new Set(result.metrics.openNets ?? [])],
             ...(bundle ? { bundle } : {}),
         }));
         if (!applied || applied.applied !== true) {
@@ -210,6 +246,11 @@ async function executeRoutingOperation(
             zones: application.zones.length,
             ...(typeof pours?.rebuilt === 'number' ? { pours_rebuilt: pours.rebuilt } : {}),
             ...(typeof pours?.pending === 'number' ? { pours_pending: pours.pending } : {}),
+            ...(typeof applied?.segmentsDropped === 'number' && applied.segmentsDropped > 0
+                ? { segments_dropped: applied.segmentsDropped }
+                : {}),
+            ...boundedList('footprint_vias_skipped', Array.isArray(applied?.footprintViasSkipped) ? applied.footprintViasSkipped : []),
+            ...clearedCopper(applied?.cleared),
         },
         routing: {
             ...(result.metrics.routedNetCount === undefined ? {} : { routed_nets: result.metrics.routedNetCount }),
@@ -223,7 +264,10 @@ async function executeRoutingOperation(
                 : { track_length_mm: Math.round(result.metrics.trackLengthMm * 1000) / 1000 }),
             elapsed_ms: Math.round(result.metrics.elapsedMs),
         },
+        ...boundedList('rule_violations_applied', ruleAudit.violations),
         drc: applied?.nativeVerification ?? 'not-run',
+        ...(typeof applied?.drcError === 'string' ? { drc_error: applied.drcError } : {}),
+        ...(record(applied?.drcSummary) ? { drc_summary: applied?.drcSummary } : {}),
         ...(diagnosticSummary.diagnostics.length ? { diagnostics: diagnosticSummary.diagnostics } : {}),
         ...(diagnosticSummary.omitted ? { diagnostics_omitted: diagnosticSummary.omitted } : {}),
         artifacts_directory: artifactsDirectory,
@@ -234,10 +278,11 @@ export async function runPcbRouterDsl(
     bridge: Bridge,
     dslFile: string,
     waitMs: number = TIMEOUT_POLICY.mutationWaitMs,
+    options: RunPcbRouterDslOptions = {},
 ) {
     const operationId = operationManager.start(
         'pcb-dsl',
-        context => executeRoutingOperation(bridge, dslFile, context),
+        context => executeRoutingOperation(bridge, dslFile, context, options),
         { resource: PCB_DOCUMENT_RESOURCE, tool: 'run_pcb_router_dsl' },
     );
     return operationManager.wait(operationId, waitMs);

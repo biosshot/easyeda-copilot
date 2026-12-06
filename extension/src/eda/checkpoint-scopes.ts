@@ -1,8 +1,9 @@
 import { executeJavaScript } from './execute-js';
+import { executeJsBudgetMs } from '../mcp-command-timeout';
 import type { ExecuteJsWireResult } from '@copilot/shared/types/execute-js';
 
 type Store = {
-    save(minor: boolean, name?: string): Promise<string | null>;
+    save(minor: boolean, name?: string, options?: { reuseUnchanged?: boolean }): Promise<string | null>;
     pin(id: string, expiresAt: number): void;
     unpin(id: string): void;
 };
@@ -25,10 +26,19 @@ export class CheckpointScopes {
         this.epoch = epoch;
     }
 
-    async execute(body: { code: string; inputs?: Record<string, string>; checkpointScope?: unknown }, api: any, epoch: number, signal?: AbortSignal): Promise<ExecuteJsWireResult> {
+    async execute(body: { code: string; inputs?: Record<string, string>; checkpointScope?: unknown; runId?: unknown; deadlineAt?: unknown; detach?: unknown }, api: any, epoch: number, signal?: AbortSignal): Promise<ExecuteJsWireResult> {
         this.sweep(epoch);
         const raw = body.checkpointScope;
-        if (raw === undefined) return executeJavaScript(body.code, api, () => this.store.save(false, 'Before JavaScript execution'), body.inputs, { signal });
+        const options = { signal, runId: body.runId, timeoutMs: executeJsBudgetMs(body.deadlineAt) };
+        // Read-only scripts on an unchanged document share one baseline instead of filling the history.
+        if (raw === undefined) {
+            return executeJavaScript(body.code, api, () => this.store.save(false, 'Before JavaScript execution', { reuseUnchanged: true }), body.inputs,
+                { ...options, detach: body.detach === true });
+        }
+        if (body.detach === true) {
+            // A scope checks its document after the script returns; a background script has not returned yet.
+            return { checkpoint: null, result: null, error: { phase: 'checkpoint', message: 'Background execution is not available inside a checkpoint scope.' } };
+        }
         let scope: Scope | undefined;
         try {
             signal?.throwIfAborted();
@@ -71,7 +81,7 @@ export class CheckpointScopes {
             signal?.throwIfAborted();
             scope.expiresAt = this.now() + this.ttlMs;
             this.store.pin(scope.checkpointId, scope.expiresAt);
-            const result = await executeJavaScript(body.code, api, async () => scope!.checkpointId, body.inputs, { signal });
+            const result = await executeJavaScript(body.code, api, async () => scope!.checkpointId, body.inputs, options);
             if (result.error) return result;
             signal?.throwIfAborted();
             if ((await api.dmt_SelectControl.getCurrentDocumentInfo())?.uuid !== scope.documentUuid && !result.error) {

@@ -66,10 +66,15 @@ async function load(rows: Saved[] = [], factory = new IDBFactory(), shadowIndexe
         applyWrite: undefined as ((content: string, attempt: number) => string) | undefined,
         readbackUnavailable: false,
         writes: [] as string[], toasts: [] as string[],
+        /** What pcb_Drc.getRegionRules returns; a function is called (it may throw). */
+        regionRules: undefined as unknown,
+        overwriteResult: true as boolean | (() => boolean),
+        onOverwrite: undefined as ((rules: unknown) => void) | undefined,
+        overwrites: [] as unknown[],
     };
     const module = { exports: {} as any };
     runInNewContext(runtime, {
-        module, exports: module.exports, indexedDB: factory, IDBKeyRange, crypto: webcrypto,
+        module, exports: module.exports, indexedDB: factory, IDBKeyRange, crypto: webcrypto, setTimeout, clearTimeout, AbortController,
         ...(shadowIndexedDB ? { indexedDB: undefined, globalThis: { indexedDB: factory, IDBKeyRange } } : {}),
         require: () => ({}),
         ESYS_ToastMessageType: { WARNING: 1, SUCCESS: 2, ERROR: 3, INFO: 4 },
@@ -90,6 +95,14 @@ async function load(rows: Saved[] = [], factory = new IDBFactory(), shadowIndexe
                     if (state.restoreError) throw new Error('restore failed');
                     if (state.restoreResult) state.content = state.applyWrite?.(content, state.writes.length) ?? content;
                     return state.restoreResult;
+                },
+            },
+            pcb_Drc: {
+                getRegionRules: async () => typeof state.regionRules === 'function' ? state.regionRules() : state.regionRules,
+                overwriteRegionRules: async (rules: unknown) => {
+                    state.overwrites.push(JSON.parse(JSON.stringify(rules)));
+                    state.onOverwrite?.(rules);
+                    return typeof state.overwriteResult === 'function' ? state.overwriteResult() : state.overwriteResult;
                 },
             },
             sys_Dialog: { showConfirmationMessage: (...args: any[]) => {
@@ -443,27 +456,440 @@ test('concurrent restores cannot retain multiple sources behind confirmation dia
     }
 });
 
+test('automatic baselines on an unchanged document reuse the newest checkpoint; named saves always store', async () => {
+    const f = await load();
+    const auto = () => f.checkpointer.save(false, 'Before JavaScript execution', { reuseUnchanged: true });
+    f.state.content = 'source A';
+    const first = await auto();
+    const toasts = f.state.toasts.length;
+    assert.equal(await auto(), first);
+    assert.equal((await f.records()).length, 1);
+    assert.equal(f.state.toasts.length, toasts, 'no toast for a reused baseline');
+
+    f.state.content = 'source B';
+    const changed = await auto();
+    assert.notEqual(changed, first);
+    assert.equal((await f.records()).length, 2);
+
+    f.state.pageId = 'page-2';
+    const otherPage = await auto();
+    assert.notEqual(otherPage, changed);
+    assert.equal((await f.records()).length, 3);
+
+    const named = await f.checkpointer.save(false, 'Before routing');
+    assert.notEqual(named, otherPage);
+    assert.notEqual(await f.checkpointer.save(false, 'Before routing'), named);
+    assert.notEqual(await f.checkpointer.save(false), named, 'a plain save is never deduplicated');
+    assert.equal((await f.records()).length, 6);
+});
+
+test('baseline reuse compares only the newest stored checkpoint, of whichever page', async () => {
+    const f = await load();
+    const auto = () => f.checkpointer.save(false, 'Before JavaScript execution', { reuseUnchanged: true });
+    const on = (pageId: string) => { f.state.pageId = pageId; f.state.content = `source of ${pageId}`; };
+    on('page-1');
+    const first = await auto();
+    on('page-2');
+    const second = await auto();
+    on('page-1');
+    const back = await auto();
+    assert.notEqual(back, first, 'an unchanged page stores a new baseline after another page stored one');
+    assert.equal(await auto(), back, 'and reuses it while it stays the newest');
+    on('page-2');
+    assert.notEqual(await auto(), second);
+    assert.equal((await f.records()).length, 4);
+});
+
+test('a header the editor regenerates on every read does not defeat baseline reuse', async () => {
+    // EasyEDA 3.2 writes a new DOCHEAD client, updateTime and version into every getDocumentSource() result.
+    const source = (client: string, time: number, extra: Record<string, unknown> = {}, endX = 100) => [
+        `{"type":"DOCHEAD"}||${JSON.stringify({ docType: 'PCB', uuid: 'pcb-1', client, updateTime: time, version: time, ...extra })}|`,
+        `{"type":"LINE","id":"t1","ticket":1}||{"netName":"NET_A","layerId":1,"startX":0,"startY":0,"endX":${endX},"endY":0,"width":10}`,
+    ].join('\n');
+    const f = await load();
+    const auto = () => f.checkpointer.save(false, 'Before JavaScript execution', { reuseUnchanged: true });
+    f.state.content = source('aaaa', 1);
+    const first = await auto();
+    f.state.content = source('bbbb', 2);
+    assert.equal(await auto(), first);
+    assert.equal((await f.records()).length, 1);
+
+    f.state.content = source('cccc', 3, { editVersion: 'other' });
+    const header = await auto();
+    assert.notEqual(header, first, 'any other header field counts');
+    f.state.content = source('dddd', 4, { editVersion: 'other' }, 200);
+    assert.notEqual(await auto(), header, 'a changed record counts');
+    assert.equal((await f.records()).length, 3);
+});
+
+test('a reused baseline is dropped after a restore, a failed insert or when its record is gone', async () => {
+    const f = await load();
+    const auto = () => f.checkpointer.save(false, 'Before JavaScript execution', { reuseUnchanged: true });
+    f.state.content = 'source A';
+    const first = await auto();
+    assert.equal(await f.checkpointer.restore(first, true), true);
+    const afterRestore = await auto();
+    assert.notEqual(afterRestore, first, 'a restore forgets the last baseline');
+    assert.equal(await auto(), afterRestore);
+
+    // The record was pruned or deleted elsewhere: never hand out a dead ID.
+    const db = await open(f.factory);
+    await new Promise<void>((resolve, reject) => {
+        const transaction = db.transaction('checkpoints', 'readwrite');
+        transaction.objectStore('checkpoints').delete(afterRestore);
+        transaction.oncomplete = () => resolve();
+        transaction.onabort = () => reject(transaction.error);
+    });
+    db.close();
+    const replacement = await auto();
+    assert.notEqual(replacement, afterRestore);
+    assert.ok((await f.records()).some(row => row._id === replacement));
+
+    f.state.content = 'source C';
+    const add = IDBObjectStore.prototype.add;
+    IDBObjectStore.prototype.add = function () { throw new Error('insert failed'); };
+    try { assert.equal(await auto(), null); }
+    finally { IDBObjectStore.prototype.add = add; }
+    f.state.content = 'source A';
+    const fresh = await auto();
+    assert.notEqual(fresh, replacement, 'a failed insert forgets the last baseline');
+});
+
+/** EasyEDA Pro 3.2: a region's rule assignment is a RULE_SELECTOR record keyed by the region; the REGION record has no rule field. */
+const REGION_RULE = 'RULE_SELECTOR:["RULE_SELECTOR",["REGION","a1b2c3"]]';
+const pcbSource = (ruleKeyValue: unknown) => [
+    '{"type":"DOCHEAD"}||{"docType":"PCB","uuid":"page-1"}|',
+    '{"type":"REGION","id":"a1b2c3","ticket":4}||{"layer":1}|',
+    `{"type":"RULE_SELECTOR","ticket":6,"id":${JSON.stringify(JSON.stringify(['RULE_SELECTOR', ['REGION', 'a1b2c3']]))}}||${JSON.stringify({ ruleOrder: 2, ruleKeyValue })}|`,
+    '{"type":"LINE","id":"d4e5f6","ticket":5}||{"net":"NET_A","layer":1}',
+].join('\n');
+
+function lossyRestore(f: Awaited<ReturnType<typeof load>>, lossy: string) {
+    let restored = false;
+    f.state.onRestore = () => { restored = true; };
+    f.state.onCapture = () => { if (restored) f.state.content = lossy; };
+}
+
+test('a PCB restore is read back and a lost region rule is reported', async () => {
+    const saved = pcbSource({ SAFE: 'R1' });
+    const f = await load([{ _id: 'pcb', timestamp: 1, content: saved, pageId: 'page-1' }]);
+    f.state.content = saved;
+    lossyRestore(f, pcbSource({}));
+    const report = await f.checkpointer.restoreWithReport('pcb', true);
+    assert.equal(report.restored, false, 'a read-back that still differs is no verified restore');
+    assert.equal(report.verification.reason, 'source-mismatch');
+    assert.deepEqual(JSON.parse(JSON.stringify(report.restore_mismatch)), {
+        differing: 1,
+        sample: [REGION_RULE],
+        region_rule_fields: [{ record: REGION_RULE, field: 'ruleKeyValue' }],
+    });
+    assert.equal(f.state.writes.length, 2, 'without saved rules to re-apply, the source is written once more');
+    assert.equal(report.attempts, 2);
+    assert.equal(report.region_rules_reapplied.reapplied, false);
+    assert.equal(await f.checkpointer.restore('pcb', true), false, 'restore() still returns a boolean');
+});
+
+test('a retry write is never sent to another page', async () => {
+    const saved = pcbSource({ SAFE: 'R1' });
+    const f = await load([{ _id: 'pcb', timestamp: 1, content: saved, pageId: 'page-1' }]);
+    f.state.content = saved;
+    let infos = 0;
+    let restored = false;
+    f.state.onRestore = () => { restored = true; };
+    // The first read-back differs (region rule lost, no saved rules); the tab switches after it, before the retry.
+    f.state.onCapture = () => { if (restored) f.state.content = pcbSource({}); };
+    f.state.onDocumentInfo = () => { if (restored && ++infos === 3) f.state.pageId = 'page-2'; };
+    const report = await f.checkpointer.restoreWithReport('pcb', true);
+    assert.equal(report.restored, false);
+    assert.equal(report.verification.reason, 'document-changed');
+    assert.equal(f.state.writes.length, 1);
+});
+
+test('a first write that empties a region rule selector and a second write that brings it back is a restore', async () => {
+    // EasyEDA Pro 3.2 after a change: the first setDocumentSource empties the region's ruleKeyValue, the same write again restores it.
+    const saved = pcbSource({ SAFE: 'R1' });
+    const f = await load([{ _id: 'pcb', timestamp: 1, content: saved, pageId: 'page-1' }]);
+    f.state.content = saved;
+    f.state.applyWrite = (content, attempt) => attempt === 1 ? pcbSource({}) : content;
+    const report = await f.checkpointer.restoreWithReport('pcb', true);
+    assert.equal(report.restored, true);
+    assert.equal(report.attempts, 2);
+    assert.equal(report.region_rules_reapplied, undefined, 'the rewrite fixed it; nothing is reported as still lost');
+    assert.deepEqual(f.state.overwrites, [], 'no saved rules: overwriteRegionRules is never called with a guess');
+});
+
+test('an automatic PCB rollback carries the restore mismatch in its outcome', async () => {
+    const saved = pcbSource({ SAFE: 'R1' });
+    const f = await load([{ _id: 'pcb', timestamp: 1, content: saved, pageId: 'page-1' }]);
+    f.state.content = saved;
+    lossyRestore(f, pcbSource({}));
+    const outcome = await f.checkpointer.rollback('pcb', { types: ['LINE'] });
+    assert.equal(outcome.rollback, 'restored');
+    assert.deepEqual(JSON.parse(JSON.stringify(outcome.restore_mismatch.region_rule_fields)), [{ record: REGION_RULE, field: 'ruleKeyValue' }]);
+});
+
+test('a clean PCB restore is verified; a failed read-back is reported, not taken for success', async () => {
+    const saved = pcbSource({ SAFE: 'R1' });
+    const clean = await load([{ _id: 'pcb', timestamp: 1, content: saved, pageId: 'page-1' }]);
+    const { region_rules_warning: warning, ...verified } = JSON.parse(JSON.stringify(await clean.checkpointer.restoreWithReport('pcb', true)));
+    assert.deepEqual(verified, { restored: true, attempts: 1 });
+    assert.match(warning, /1 region rule assignment\(s\); EasyEDA can drop them at the next save/);
+
+    const unreadable = await load([{ _id: 'pcb', timestamp: 1, content: saved, pageId: 'page-1' }]);
+    let restored = false;
+    unreadable.state.onRestore = () => { restored = true; };
+    unreadable.state.onCapture = () => { if (restored) throw new Error('source read failed'); };
+    const report = await unreadable.checkpointer.restoreWithReport('pcb', true);
+    assert.equal(report.restored, false);
+    assert.equal(report.verification.reason, 'readback-unavailable');
+    assert.equal(report.restore_check_error, 'source read failed');
+});
+
+test('an automatic PCB rollback reports a failed read-back without failing', async () => {
+    const saved = pcbSource({ SAFE: 'R1' });
+    const f = await load([{ _id: 'pcb', timestamp: 1, content: saved, pageId: 'page-1' }]);
+    f.state.content = saved;
+    let restored = false;
+    f.state.onRestore = () => { restored = true; };
+    f.state.onCapture = () => { if (restored) throw new Error('source read failed'); };
+    const outcome = await f.checkpointer.rollback('pcb', { types: ['LINE'] });
+    assert.equal(outcome.rollback, 'restored');
+    assert.equal(outcome.restore_check_error, 'source read failed');
+});
+
+test('a restore of a PCB with region rule assignments warns that a later save can drop them; without assignments it does not', async () => {
+    // A verified restore cannot see this loss: it only shows after the next save, close or reopen.
+    const ruled = await load([{ _id: 'pcb', timestamp: 1, content: pcbSource({ SAFE: 'R1' }), pageId: 'page-1' }]);
+    const report = await ruled.checkpointer.restoreWithReport('pcb', true);
+    assert.equal(report.restored, true);
+    assert.match(report.region_rules_warning, /read eda\.pcb_Drc\.getRegionRules\(\) with execute_js/);
+    const outcome = await ruled.checkpointer.rollback('pcb', { types: ['LINE'] });
+    assert.equal(outcome.rollback, 'restored');
+    assert.match(outcome.region_rules_warning, /region rule assignment/);
+
+    for (const ruleKeyValue of [{}, { SAFE: null }]) {
+        const plain = await load([{ _id: 'pcb', timestamp: 1, content: pcbSource(ruleKeyValue), pageId: 'page-1' }]);
+        assert.equal((await plain.checkpointer.restoreWithReport('pcb', true)).region_rules_warning, undefined);
+    }
+    const refused = await load([{ _id: 'pcb', timestamp: 1, content: pcbSource({ SAFE: 'R1' }), pageId: 'page-1' }]);
+    refused.state.restoreResult = false;
+    assert.equal((await refused.checkpointer.restoreWithReport('pcb', true)).region_rules_warning, undefined, 'nothing written, nothing to warn about');
+});
+
+test('a schematic restore is read back once and never touches region rules', async () => {
+    const f = await load([{ _id: 'sch', timestamp: 1, content: 'schematic source', pageId: 'page-1' }]);
+    let reads = 0;
+    f.state.onCapture = () => { reads++; };
+    assert.deepEqual(JSON.parse(JSON.stringify(await f.checkpointer.restoreWithReport('sch', true))), { restored: true, attempts: 1 });
+    assert.equal(reads, 1);
+    assert.deepEqual(f.state.overwrites, []);
+});
+
+test('a schematic restore whose hidden ATTRs read back with zIndex -2 instead of null is verified in one write', async () => {
+    const page = (zIndex: unknown) => [
+        '{"type":"DOCHEAD"}||{"docType":"SCH_PAGE","uuid":"page-1"}|',
+        `{"type":"ATTR","id":"e7","ticket":3}||${JSON.stringify({ parentId: 'e5', key: 'Unique ID', value: '', valueVisible: false, zIndex })}`,
+    ].join('\n');
+    const f = await load([{ _id: 'sch', timestamp: 1, content: page(null), pageId: 'page-1' }]);
+    f.state.content = page(null);
+    lossyRestore(f, page(-2));
+    assert.deepEqual(JSON.parse(JSON.stringify(await f.checkpointer.restoreWithReport('sch', true))), { restored: true, attempts: 1 });
+    assert.equal(f.state.writes.length, 1);
+});
+
+const regionRules = [{ name: 'R1', regions: ['a1b2c3'] }];
+
+test('a PCB checkpoint keeps the region rules; reused baselines read them only once', async () => {
+    const f = await load();
+    f.state.content = pcbSource({ SAFE: 'R1' });
+    let reads = 0;
+    f.state.regionRules = () => { reads++; return regionRules; };
+    const id = await f.checkpointer.save(false, undefined, { reuseUnchanged: true });
+    assert.equal(await f.checkpointer.save(false, undefined, { reuseUnchanged: true }), id);
+    assert.equal(reads, 1, 'a reused baseline costs no region rules read');
+    const [saved] = await f.records() as Array<Saved & { regionRules?: unknown }>;
+    assert.deepEqual(saved.regionRules, regionRules);
+    const read = await f.checkpointer.read(id);
+    assert.equal('regionRules' in read, false);
+});
+
+test('a failed or empty region rules read never fails the save', async () => {
+    for (const rules of [() => { throw new Error('beta API failed'); }, [], null, [1, 2]]) {
+        const f = await load();
+        f.state.content = pcbSource({ SAFE: 'R1' });
+        f.state.regionRules = rules;
+        const id = await f.checkpointer.save(false);
+        assert.ok(id, 'saved');
+        const [saved] = await f.records() as Array<Saved & { regionRules?: unknown }>;
+        assert.equal('regionRules' in saved, false);
+    }
+});
+
+test('rules read after a tab switch are not kept with the checkpoint', async () => {
+    const f = await load();
+    f.state.content = pcbSource({ SAFE: 'R1' });
+    f.state.regionRules = () => { f.state.pageId = 'page-2'; return regionRules; };
+    assert.ok(await f.checkpointer.save(false));
+    const [saved] = await f.records() as Array<Saved & { regionRules?: unknown }>;
+    assert.equal(saved.pageId, 'page-1');
+    assert.equal('regionRules' in saved, false);
+});
+
+test('a region rule field on a REGION record (other EasyEDA versions) is still found and written back', async () => {
+    const legacy = (ruleKeyValue: unknown) => [
+        '{"type":"DOCHEAD"}||{"docType":"PCB","uuid":"page-1"}|',
+        `{"type":"REGION","id":"a1b2c3","ticket":4}||${JSON.stringify({ layer: 1, ruleKeyValue })}`,
+    ].join('\n');
+    const saved = legacy({ SAFE: 'R1' });
+    const f = await load([{ _id: 'pcb', timestamp: 1, content: saved, pageId: 'page-1', regionRules } as Saved]);
+    f.state.content = saved;
+    f.state.applyWrite = () => legacy({});
+    f.state.onOverwrite = () => { f.state.content = saved; };
+    const report = await f.checkpointer.restoreWithReport('pcb', true);
+    assert.equal(report.restored, true);
+    assert.equal(report.attempts, 1);
+    assert.deepEqual(JSON.parse(JSON.stringify(report.region_rules_reapplied.fixed)), [{ record: 'REGION:a1b2c3', field: 'ruleKeyValue' }]);
+});
+
+test('a lost region rule is written back from the saved rules and read back again', async () => {
+    const saved = pcbSource({ SAFE: 'R1' });
+    const f = await load([{ _id: 'pcb', timestamp: 1, content: saved, pageId: 'page-1', regionRules } as Saved]);
+    f.state.content = saved;
+    // The restore loses the rule; writing the saved region rules brings it back.
+    let lost = false;
+    f.state.onRestore = () => { lost = true; };
+    f.state.onCapture = () => { if (lost) f.state.content = pcbSource({}); };
+    f.state.onOverwrite = () => { lost = false; f.state.content = saved; };
+    const report = await f.checkpointer.restoreWithReport('pcb', true);
+    assert.equal(report.restored, true);
+    assert.deepEqual(f.state.overwrites, [regionRules]);
+    assert.equal(report.restore_mismatch, undefined, 'the second read-back matches');
+    assert.deepEqual(JSON.parse(JSON.stringify(report.region_rules_reapplied)), {
+        reapplied: true, fixed: [{ record: REGION_RULE, field: 'ruleKeyValue' }], still_differing: 0,
+    });
+});
+
+test('a region rule that does not come back is still reported after re-applying', async () => {
+    const saved = pcbSource({ SAFE: 'R1' });
+    const f = await load([{ _id: 'pcb', timestamp: 1, content: saved, pageId: 'page-1', regionRules } as Saved]);
+    f.state.content = saved;
+    lossyRestore(f, pcbSource({}));
+    const outcome = await f.checkpointer.rollback('pcb', { types: ['LINE'] });
+    assert.equal(outcome.rollback, 'restored');
+    assert.equal(f.state.writes.length, 2, 'the source is written once more after a re-apply that did not help');
+    assert.equal(f.state.overwrites.length, 2, 'and the rules are re-applied after each write');
+    assert.deepEqual(JSON.parse(JSON.stringify(outcome.region_rules_reapplied)), { reapplied: true, fixed: [], still_differing: 1 });
+    assert.deepEqual(JSON.parse(JSON.stringify(outcome.restore_mismatch.region_rule_fields)), [{ record: REGION_RULE, field: 'ruleKeyValue' }]);
+});
+
+test('without saved rules, or when overwriting fails, nothing is claimed as re-applied', async () => {
+    const saved = pcbSource({ SAFE: 'R1' });
+    const old = await load([{ _id: 'pcb', timestamp: 1, content: saved, pageId: 'page-1' }]);
+    old.state.content = saved;
+    lossyRestore(old, pcbSource({}));
+    const report = await old.checkpointer.restoreWithReport('pcb', true);
+    assert.deepEqual(old.state.overwrites, [], 'never overwrite all region rules without a saved list');
+    assert.equal(report.region_rules_reapplied.reapplied, false);
+    assert.match(report.region_rules_reapplied.reason, /no saved region rules/);
+    assert.equal(report.restore_mismatch.differing, 1);
+
+    for (const [result, reason] of [[false, /returned false/], [() => { throw new Error('beta API failed'); }, /beta API failed/]] as const) {
+        const f = await load([{ _id: 'pcb', timestamp: 1, content: saved, pageId: 'page-1', regionRules } as Saved]);
+        f.state.content = saved;
+        lossyRestore(f, pcbSource({}));
+        f.state.overwriteResult = result;
+        const failed = await f.checkpointer.restoreWithReport('pcb', true);
+        assert.equal(failed.restored, false);
+        assert.equal(failed.region_rules_reapplied.reapplied, false);
+        assert.match(failed.region_rules_reapplied.reason, reason);
+        assert.equal(failed.region_rules_reapplied.still_differing, 1);
+    }
+});
+
+test('a mismatch without region rule fields does not touch the region rules', async () => {
+    const saved = pcbSource({ SAFE: 'R1' });
+    const f = await load([{ _id: 'pcb', timestamp: 1, content: saved, pageId: 'page-1', regionRules } as Saved]);
+    f.state.content = saved;
+    lossyRestore(f, saved.replace('"NET_A"', '"NET_B"'));
+    const report = await f.checkpointer.restoreWithReport('pcb', true);
+    assert.deepEqual(f.state.overwrites, []);
+    assert.equal(report.region_rules_reapplied, undefined);
+    assert.deepEqual(JSON.parse(JSON.stringify(report.restore_mismatch.sample)), ['LINE:d4e5f6']);
+});
+
+test('a tab switch after the restore stops the read-back and never overwrites the other PCB\'s region rules', async () => {
+    const saved = pcbSource({ SAFE: 'R1' });
+    // The switch lands before the first read-back: nothing is compared against the other page.
+    const early = await load([{ _id: 'pcb', timestamp: 1, content: saved, pageId: 'page-1', regionRules } as Saved]);
+    early.state.content = saved;
+    early.state.onRestore = () => { early.state.pageId = 'page-2'; };
+    const before = await early.checkpointer.restoreWithReport('pcb', true);
+    assert.equal(before.restored, false);
+    assert.equal(before.verification.reason, 'document-changed');
+    assert.equal(before.restore_mismatch, undefined);
+    assert.deepEqual(early.state.overwrites, []);
+
+    // The switch lands during the first read-back, which then reads the other PCB: its rules are not overwritten.
+    const late = await load([{ _id: 'pcb', timestamp: 1, content: saved, pageId: 'page-1', regionRules } as Saved]);
+    late.state.content = saved;
+    let restored = false;
+    late.state.onRestore = () => { restored = true; };
+    late.state.onCapture = () => { if (restored) { late.state.pageId = 'page-2'; late.state.content = pcbSource({}); } };
+    const during = await late.checkpointer.restoreWithReport('pcb', true);
+    assert.equal(during.restored, false);
+    assert.deepEqual(late.state.overwrites, [], 'overwriteRegionRules is never called on another page');
+    assert.equal(during.verification.reason, 'document-changed', 'the other page\'s source is not compared');
+    assert.equal(during.region_rules_reapplied, undefined);
+});
+
+test('a switch after re-applying is reported as a failed read-back, not as another page\'s diff', async () => {
+    const saved = pcbSource({ SAFE: 'R1' });
+    const f = await load([{ _id: 'pcb', timestamp: 1, content: saved, pageId: 'page-1', regionRules } as Saved]);
+    f.state.content = saved;
+    lossyRestore(f, pcbSource({}));
+    f.state.onOverwrite = () => { f.state.pageId = 'page-2'; };
+    const report = await f.checkpointer.restoreWithReport('pcb', true);
+    assert.equal(report.restored, false);
+    assert.equal(report.verification.reason, 'document-changed');
+    assert.equal(f.state.overwrites.length, 1);
+    assert.match(report.restore_check_error, /re-applying region rules failed: the active page is no longer/);
+    assert.equal(report.region_rules_reapplied.reapplied, true);
+});
+
+test('an unreadable active page after the restore is reported as a page change and writes nothing more', async () => {
+    const saved = pcbSource({ SAFE: 'R1' });
+    const f = await load([{ _id: 'pcb', timestamp: 1, content: saved, pageId: 'page-1', regionRules } as Saved]);
+    f.state.content = saved;
+    lossyRestore(f, pcbSource({}));
+    f.state.onRestore = () => { f.state.documentInfoError = true; };
+    const report = await f.checkpointer.restoreWithReport('pcb', true);
+    assert.equal(report.restored, false);
+    assert.equal(report.verification.reason, 'document-changed');
+    assert.deepEqual(f.state.overwrites, []);
+    assert.equal(f.state.writes.length, 1);
+});
+
 /** Results are created inside the vm context; compare their JSON shape. */
 const plain = (value: unknown) => JSON.parse(JSON.stringify(value));
 
-const pcbSource = (client: string, tracks: Array<[string, number, number]>) => [
+const trackSource = (client: string, tracks: Array<[string, number, number]>) => [
     `{"type":"DOCHEAD"}||{"docType":"PCB","uuid":"pcb-1","client":"${client}","updateTime":1}`,
     ...tracks.map(([id, ticket, endX]) =>
         `{"type":"LINE","id":"${id}","ticket":${ticket}}||{"netName":"NET_A","layerId":1,"startX":0,"startY":0,"endX":${endX},"endY":0,"width":10}`),
 ].map((record, index, all) => index < all.length - 1 ? `${record}|` : record).join('\n');
 
 test('an accepted write is reported as restored only after the readback matches the checkpoint', async () => {
-    const saved = pcbSource('saved', [['t1', 1, 100], ['t2', 2, 200]]);
+    const saved = trackSource('saved', [['t1', 1, 100], ['t2', 2, 200]]);
     const f = await load([{ _id: 'cp', timestamp: 1, content: saved, pageId: 'page-1' }]);
     // The editor renumbers tickets, reorders records and regenerates the header.
-    f.state.applyWrite = () => pcbSource('readback', [['t2', 7, 200], ['t1', 8, 100]]);
+    f.state.applyWrite = () => trackSource('readback', [['t2', 7, 200], ['t1', 8, 100]]);
     assert.deepEqual(plain(await f.checkpointer.restoreWithReport('cp', true)), { restored: true, attempts: 1 });
     assert.equal(f.state.writes.length, 1);
 });
 
 test('a write accepted but not applied is retried once, then reported with the differing records', async () => {
-    const saved = pcbSource('saved', [['t1', 1, 100], ['t2', 2, 200]]);
-    const routed = pcbSource('routed', [['t1', 1, 100], ['t2', 2, 250], ['t9', 3, 900]]);
+    const saved = trackSource('saved', [['t1', 1, 100], ['t2', 2, 200]]);
+    const routed = trackSource('routed', [['t1', 1, 100], ['t2', 2, 250], ['t9', 3, 900]]);
     const f = await load([{ _id: 'cp', timestamp: 1, content: saved, pageId: 'page-1' }]);
     await f.checkpointer.save(true);
     f.state.content = routed;
@@ -476,6 +902,7 @@ test('a write accepted but not applied is retried once, then reported with the d
             reason: 'source-mismatch',
             difference: { missing: {}, unexpected: { LINE: 1 }, changed: { LINE: 1 }, total: 2 },
         },
+        restore_mismatch: { differing: 2, sample: ['LINE:t2', 'LINE:t9'] },
     });
     assert.equal(f.state.writes.length, 2);
     assert.ok(f.state.toasts.includes('Checkpoint restore not verified: 2 record(s) still differ'));
@@ -483,9 +910,9 @@ test('a write accepted but not applied is retried once, then reported with the d
 });
 
 test('a second write that applies the checkpoint completes the restore', async () => {
-    const saved = pcbSource('saved', [['t1', 1, 100]]);
+    const saved = trackSource('saved', [['t1', 1, 100]]);
     const f = await load([{ _id: 'cp', timestamp: 1, content: saved, pageId: 'page-1' }]);
-    f.state.applyWrite = (content, attempt) => attempt === 1 ? pcbSource('stale', [['t1', 1, 150]]) : content;
+    f.state.applyWrite = (content, attempt) => attempt === 1 ? trackSource('stale', [['t1', 1, 150]]) : content;
     assert.deepEqual(plain(await f.checkpointer.restoreWithReport('cp', true)), { restored: true, attempts: 2 });
 });
 

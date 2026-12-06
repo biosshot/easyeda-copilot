@@ -86,12 +86,19 @@ def path_points(source, *, mm_per_unit, max_error_mm=.005):
         if len(pts)>200000: raise ValueError('Polygon point budget exceeded')
     return pts
 
-def source_geometry(source, *, mm_per_unit, filled=True, line_width=0, max_error_mm=.005, fill_rule='evenodd', repair_invalid=False, diagnostics=None):
+def source_geometry(source, *, mm_per_unit, filled=True, line_width=0, max_error_mm=.005, fill_rule='evenodd', repair_invalid=False, diagnostics=None, stroke_mm=None):
     """Complex contours combine by even/odd parity; open strokes stay strokes.
 
     Repair is opt-in, emits warnings and may alter topology. Never silently use
     repaired geometry as proof of clearance or electrical connectivity.
+
+    stroke_mm: for a filled poured contour (getState_PourFills() entry with
+    fill=True). EasyEDA stores such a ring as the centre line of the pour's
+    stroke, so the copper edge lies stroke_mm/2 outside it (and holes shrink
+    by the same amount). The filled entry itself carries lineWidth 0, so pass
+    the stroke explicitly; it is ignored for stroked paths (fill=False).
     """
+    if stroke_mm is not None and (_number(stroke_mm)<0): raise ValueError('stroke_mm must not be negative')
     if fill_rule!='evenodd': raise ValueError('Only explicitly verified evenodd contours are supported')
     if not source: return GeometryCollection()
     rings=source if isinstance(source[0],(list,tuple)) else [source]
@@ -124,6 +131,9 @@ def source_geometry(source, *, mm_per_unit, filled=True, line_width=0, max_error
             if len(points)<2: raise ValueError('Stroke needs two points')
             q=max(2,_steps(width/2,math.pi/2,max_error_mm))
             result=result.union(LineString(points).buffer(width/2,quad_segs=q))
+    if filled and stroke_mm and not result.is_empty:
+        q=max(2,_steps(stroke_mm/2,math.pi/2,max_error_mm))
+        result=result.buffer(stroke_mm/2,quad_segs=q,join_style='round')
     return result
 
 def pad_geometry(shape, x, y, rotation, *, mm_per_unit, max_error_mm=.005):

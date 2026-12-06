@@ -4,6 +4,13 @@ export interface Checkpoint {
     content: string;
     name?: string;
     pageId?: string;
+    /** designFingerprint of `content` (see rollback-guard.ts). Absent or a raw-source fingerprint on older records; computed on demand. */
+    fingerprint?: string;
+    /**
+     * PCB only: eda.pcb_Drc.getRegionRules() when the checkpoint was saved, as JSON data. A restore can drop a
+     * region's rule assignment; these are written back when the read-back shows it.
+     */
+    regionRules?: Array<Record<string, unknown>>;
 }
 
 export type CheckpointMetadata = Omit<Checkpoint, 'content'>;
@@ -148,6 +155,11 @@ export const checkpointStore = {
     count: () => transact<number>('readonly', (store, result, guard) => {
         const request = store.count();
         request.onsuccess = guard(() => result(request.result));
+    }),
+    /** Key-only lookup: whether a record still exists, without loading its source. */
+    has: (id: string) => transact<boolean>('readonly', (store, result, guard) => {
+        const request = store.getKey(id);
+        request.onsuccess = guard(() => result(request.result !== undefined));
     }),
     get: (id: string) => transact<Checkpoint | undefined>('readonly', (store, result, guard) => {
         const request = store.get(id);

@@ -16,8 +16,9 @@ export const TIMEOUT_POLICY = {
 const LONG_RUNNING_EVENTS = new Set([
     'assemble-circuit', 'beautify-current-page', 'assemble-board',
     'export-routing-input', 'apply-routing-result',
-    'check-pcb-drc', 'inspect-net', 'inspect-component',
+    'check-pcb-drc', 'inspect-net', 'inspect-component', 'get-pcb-geometry',
     'annotate-designators', 'import-pcb-changes', 'sync-current-document',
+    'edit-schematic', 'edit-pcb',
 ]);
 
 /** Shared default for MCP requests and the extension command watchdog. */

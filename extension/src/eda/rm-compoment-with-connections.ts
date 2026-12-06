@@ -393,13 +393,20 @@ async function rmUnunsedShortSym(allWires: EasyEDAWire[], net: string) {
         ...await eda.sch_PrimitiveComponent.getAllPrimitiveId(ESCH_PrimitiveComponentType.NET_PORT).catch(e => [])
     ]
 
-    const shortSymbols = await getPrimitiveById(shortSymbolsIds).catch(e => []);
+    // One get per id: a batch get throws as a whole when any id cannot be read, and its result need not line up
+    // with the ids. Unreadable ids are skipped.
+    for (const id of shortSymbolsIds) {
+        let onNet = false;
+        try {
+            const shortSymbol = await getPrimitiveById(id);
+            onNet = Boolean(shortSymbol) && (shortSymbol!.getState_Net() === net
+                || shortSymbol!.getState_OtherProperty()?.['Global Net Name'] === net);
+        } catch {
+            continue;
+        }
+        if (!onNet) continue;
 
-    for (let idx = 0; idx < shortSymbolsIds.length; idx++) {
-        if (shortSymbols[idx].getState_Net() !== net
-            && shortSymbols[idx].getState_OtherProperty()?.['Global Net Name'] !== net) continue;
-
-        const pos = await getShortSymPos(shortSymbolsIds[idx]);
+        const pos = await getShortSymPos(id);
 
         if (!pos) continue;
 
@@ -411,7 +418,7 @@ async function rmUnunsedShortSym(allWires: EasyEDAWire[], net: string) {
         );
 
         if (wireIndex === -1) {
-            await eda.sch_PrimitiveComponent.delete(shortSymbolsIds[idx]).catch(e => undefined);
+            await eda.sch_PrimitiveComponent.delete(id).catch(e => undefined);
         }
     }
 }

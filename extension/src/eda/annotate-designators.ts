@@ -1,4 +1,8 @@
 import { checkpointer } from './checkpointer';
+import { formatRollbackReadBack, type RollbackRefusal } from '@copilot/shared/rollback';
+import { RollbackRefusedError } from './rollback-guard';
+import { annotationRollbackScope } from './rollback-scopes';
+import { shortDelay } from './editor-timers';
 import {
     type AnnotatableComponentUnit,
     componentBaseDesignator,
@@ -26,7 +30,7 @@ export type DesignatorAnnotationResult = {
 
 const PAGE_SETTLE_MS = 400;
 
-const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+const delay = shortDelay;
 
 async function openDocument(documentUuid: string, signal?: AbortSignal) {
     signal?.throwIfAborted();
@@ -88,6 +92,7 @@ async function applyPlan(
     plan: DesignatorAnnotationPlan,
     checkpoints: Map<string, string>,
     signal?: AbortSignal,
+    touched = new Map<string, Set<string>>(),
 ) {
     const expectedByUnit = assignmentByUnit(plan);
     const changedPageUuids = new Set(plan.changed.flatMap(item => item.component.units.map(unit => unit.pageUuid)));
@@ -99,6 +104,8 @@ async function applyPlan(
         signal?.throwIfAborted();
         if (!checkpointId) throw new Error(`Failed to create annotation checkpoint for page: ${page.name}`);
         checkpoints.set(page.uuid, checkpointId);
+        const pageTouched = new Set<string>();
+        touched.set(page.uuid, pageTouched);
 
         const components = (await eda.sch_PrimitiveComponent.getAll()).filter(component => (
             component.getState_ComponentType() === ESCH_PrimitiveComponentType.COMPONENT
@@ -112,6 +119,7 @@ async function applyPlan(
                 component.getState_SubPartName?.() ?? '',
             );
             if (expected === undefined || actual === expected) continue;
+            pageTouched.add(component.getState_PrimitiveId());
             component.setState_Designator(expected);
             await component.done();
             signal?.throwIfAborted();
@@ -144,25 +152,36 @@ async function verifyPlan(pages: IDMT_SchematicPageItem[], plan: DesignatorAnnot
     }
 }
 
-async function rollbackPages(pages: IDMT_SchematicPageItem[], checkpoints: Map<string, string>) {
+async function rollbackPages(
+    pages: IDMT_SchematicPageItem[],
+    checkpoints: Map<string, string>,
+    touched: Map<string, Set<string>>,
+) {
     const failed: string[] = [];
+    const refused: RollbackRefusal[] = [];
+    // Restored pages whose read-back still differs from the checkpoint, with what it reports.
+    const unverified: string[] = [];
     for (const page of [...pages].reverse()) {
         const checkpointId = checkpoints.get(page.uuid);
         if (!checkpointId) continue;
         try {
             await openDocument(page.uuid);
-            if (!await checkpointer.restore(checkpointId, true)) failed.push(page.name);
+            const outcome = await checkpointer.rollback(checkpointId, annotationRollbackScope(touched.get(page.uuid) ?? []));
+            if (outcome.rollback === 'refused') refused.push(outcome);
+            else if (outcome.rollback !== 'restored') failed.push(page.name);
+            else if (formatRollbackReadBack(outcome)) unverified.push(`${page.name}${formatRollbackReadBack(outcome)}`);
         } catch {
             failed.push(page.name);
         }
     }
-    return failed;
+    return { failed, refused, unverified };
 }
 
 export async function annotateDesignators(mode: DesignatorAnnotationMode, signal?: AbortSignal): Promise<DesignatorAnnotationResult> {
     const originalDocument = await eda.dmt_SelectControl.getCurrentDocumentInfo().catch(() => undefined);
     let pages: IDMT_SchematicPageItem[] = [];
     const checkpoints = new Map<string, string>();
+    const touched = new Map<string, Set<string>>();
 
     try {
         await ensureSchematicPage(signal);
@@ -172,15 +191,24 @@ export async function annotateDesignators(mode: DesignatorAnnotationMode, signal
         const units = await readSchematicUnits(pages, signal);
         const plan = planDesignatorAnnotation(units, mode);
         try {
-            await applyPlan(pages, plan, checkpoints, signal);
+            await applyPlan(pages, plan, checkpoints, signal, touched);
             await verifyPlan(pages, plan, signal);
         } catch (error) {
             if (signal?.aborted) throw error;
-            const rollbackFailed = await rollbackPages(pages, checkpoints);
+            const { failed: rollbackFailed, refused, unverified } = await rollbackPages(pages, checkpoints, touched);
             const message = error instanceof Error ? error.message : String(error);
-            throw new Error(rollbackFailed.length
+            const readBack = unverified.length ? `; read-back after rollback still differs on: ${unverified.join(' | ')}` : '';
+            const failure = (rollbackFailed.length
                 ? `${message}; annotation rollback failed for: ${rollbackFailed.join(', ')}`
-                : `${message}; annotation transaction rolled back`);
+                : refused.length ? message : `${message}; annotation transaction rolled back`) + readBack;
+            if (refused.length) {
+                // One refusal per page; report the first in the structured part and list all IDs in the text.
+                throw new RollbackRefusedError(
+                    `${failure}; refused pages kept their checkpoints: ${refused.map(item => item.checkpointId).join(', ')}`,
+                    refused[0],
+                );
+            }
+            throw new Error(failure);
         }
 
         return {

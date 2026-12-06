@@ -11,8 +11,10 @@ export interface ConnectOptions {
     /** Omit to bind the active document. null explicitly allows switching documents. */
     documentUuid?: string | null;
     timeoutMs?: number;
-    /** One checkpoint for the whole Node.js script by default. false keeps checkpoint-per-request behavior. */
+    /** One checkpoint for the whole Node.js script by default. false: each request gets its own automatic baseline, reused while the document is unchanged. */
     checkpointScope?: string | false;
+    /** Act as this page-lease client, e.g. `locked_by.client_id` from the agent's own lock_page. Defaults to a fresh ID. */
+    clientId?: string;
 }
 export interface EasyEdaInstance {
     instanceId: string;
@@ -25,7 +27,8 @@ export interface ExecuteJsOptions {
     code?: string;
     file_path?: string;
     inputs?: Record<string, string>;
-    input_files?: Record<string, { path: string; encoding?: 'utf8' }>;
+    /** A bare absolute path string is the same as { path }. */
+    input_files?: Record<string, string | { path: string; encoding?: 'utf8' }>;
 }
 export declare class SdkError extends Error {
     checkpoint: string | null;

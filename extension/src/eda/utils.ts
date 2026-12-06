@@ -104,9 +104,8 @@ export function getPrimitiveById(primitiveId: string | string[]) {
         return eda.sch_PrimitiveComponent.get(primitiveId).then(r => Array.isArray(r) ? r[0] : r);
 }
 
-export async function yieldToEventLoop() {
-    await new Promise<void>(resolve => setTimeout(resolve, 0));
-}
+// Background windows throttle setTimeout(0) to about a second; the shared helper uses a MessageChannel tick.
+export { yieldToEventLoop } from './editor-timers';
 
 export const VERSION_EDASYEDA = eda.sys_Environment.getEditorCurrentVersion().split('.').map(Number);
 

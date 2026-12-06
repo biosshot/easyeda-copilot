@@ -3,7 +3,8 @@ import * as z from 'zod/v4';
 import type { Bridge } from '../bridge';
 import type { SchematicGroups } from '@copilot/shared/types/schematic-groups';
 import { textResult } from '../utils/tool-result';
-import { toolHandler } from './handler';
+import { documentToolHandler } from './handler';
+import { documentUuidInput } from '../operations/document-target';
 
 export function registerSchematicGroupTools(server: McpServer, bridge: Bridge) {
     server.registerTool(
@@ -21,10 +22,11 @@ export function registerSchematicGroupTools(server: McpServer, bridge: Bridge) {
             inputSchema: z.object({
                 get_full_schematic_groups: z.boolean().default(false)
                     .describe('Read and concatenate schematic groups from every page in the current schematic.'),
+                document_uuid: documentUuidInput('schematic page (any page of the schematic with get_full_schematic_groups)'),
             }),
             annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
         },
-        toolHandler(bridge, async ({ get_full_schematic_groups }) => {
+        documentToolHandler(bridge, async ({ get_full_schematic_groups }) => {
             const result = await bridge.requestEasyEda('get-schematic-groups', { get_full_schematic_groups }) as SchematicGroups;
             return textResult(result);
         }),

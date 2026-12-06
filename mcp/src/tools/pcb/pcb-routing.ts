@@ -2,6 +2,7 @@ import { TIMEOUT_POLICY } from '@copilot/shared/timeout-policy';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp';
 import * as z from 'zod/v4';
 import type { Bridge } from '../../bridge';
+import { currentTarget } from '../../operations/cancellation';
 import { runPcbRouterDsl } from '../../routing/routing-operation';
 import { ROUTER_DSL_DOC_PATH, SKILL_DOC_PATH } from '../../utils/dirs';
 import { textResult } from '../../utils/tool-result';
@@ -38,12 +39,20 @@ export function registerPcbRoutingTools(server: McpServer, bridge: Bridge) {
                 file: z.string().min(1).describe('Path to a JavaScript PCB routing DSL file.'),
                 wait_ms: z.number().int().min(1_000).max(TIMEOUT_POLICY.operationWaitMaxMs).default(DEFAULT_ROUTING_WAIT_MS)
                     .describe('Initial synchronous wait before returning a pcb-dsl operation_id.'),
+                apply_rule_violations: z.boolean().default(false)
+                    .describe('Apply routed copper even when it is on a layer outside the net\'s allowedLayers or below the minimum track width or via size. By default such a result is refused and the board is left unchanged.'),
             }),
         },
-        targetedToolHandler(bridge, async ({ file, wait_ms }) => textResult(await runPcbRouterDsl(
-            bridge,
-            file,
-            wait_ms ?? DEFAULT_ROUTING_WAIT_MS,
-        ))),
+        targetedToolHandler(bridge, async ({ file, wait_ms, apply_rule_violations }) => {
+            // Refuse before routing when another client leases this PCB; the broker enforces again at apply.
+            const target = currentTarget();
+            if (target) await bridge.assertDocumentWritable?.(target);
+            return textResult(await runPcbRouterDsl(
+                bridge,
+                file,
+                wait_ms ?? DEFAULT_ROUTING_WAIT_MS,
+                { applyRuleViolations: apply_rule_violations === true },
+            ));
+        }),
     );
 }

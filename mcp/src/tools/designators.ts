@@ -3,6 +3,7 @@ import * as z from 'zod/v4';
 import { Bridge } from '../bridge';
 import { textResult } from '../utils/tool-result';
 import { managedMutationHandler } from './handler';
+import { documentUuidInput } from '../operations/document-target';
 
 export function registerDesignatorTools(server: McpServer, bridge: Bridge) {
     server.registerTool(
@@ -15,11 +16,12 @@ export function registerDesignatorTools(server: McpServer, bridge: Bridge) {
                 mode: z.enum(['preserve', 'resequence']).default('preserve').describe(
                     'preserve changes only duplicate or unnumbered designators; resequence recalculates every trailing number in page and position order.',
                 ),
+                document_uuid: documentUuidInput('schematic page or linked PCB whose schematic is annotated'),
             }),
         },
         managedMutationHandler(bridge, 'annotate_designators', async ({ mode }) => textResult(await bridge.requestEasyEda(
             'annotate-designators',
             { mode },
-        ))),
+        )), { addressable: true }),
     );
 }

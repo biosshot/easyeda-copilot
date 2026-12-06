@@ -345,9 +345,9 @@ async def _worker(node=None):
     return Session(process)
 
 
-async def connect(*, instance_id=None, document_uuid=UNDEFINED, url=None, timeout_ms=None, node=None):
+async def connect(*, instance_id=None, document_uuid=UNDEFINED, url=None, timeout_ms=None, node=None, client_id=None):
     session = await _worker(node)
-    options = {k: v for k, v in {'instanceId': instance_id, 'url': url, 'timeoutMs': timeout_ms}.items() if v is not None}
+    options = {k: v for k, v in {'instanceId': instance_id, 'url': url, 'timeoutMs': timeout_ms, 'clientId': client_id}.items() if v is not None}
     if document_uuid is not UNDEFINED: options['documentUuid'] = document_uuid
     try:
         info = await session._rpc('connect', options)

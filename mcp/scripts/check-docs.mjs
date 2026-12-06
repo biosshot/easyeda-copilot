@@ -30,5 +30,18 @@ for (const name of readdirSync(root, { recursive: true }).filter(name => name.en
     links++;
   }
 }
-assert.equal(errors.length, 0, `Unavailable packaged documentation links:\n${errors.join('\n')}`);
+// execute_js reuses an unchanged baseline, so no page may still promise a new checkpoint per execution.
+const reuseClaims = [/every (?:later |underlying )?(?:execution|request)[^.]*creates a (?:newer )?checkpoint/i, /checkpoint-per-request/i];
+for (const name of readdirSync(root, { recursive: true }).filter(name => name.endsWith('.md'))) {
+  const text = readFileSync(resolve(root, name), 'utf8');
+  for (const claim of reuseClaims) if (claim.test(text)) errors.push(`${name}: says every execution stores a new checkpoint (${claim})`);
+}
+// The SDK typings ship with the docs and carry the same promise in their JSDoc.
+for (const name of ['../src/lib/index.ts', '../src/lib/public.d.ts']) {
+  const full = resolve(root, name);
+  if (!existsSync(full)) continue;
+  const text = readFileSync(full, 'utf8');
+  for (const claim of reuseClaims) if (claim.test(text)) errors.push(`${name}: says every execution stores a new checkpoint (${claim})`);
+}
+assert.equal(errors.length, 0, `Documentation errors:\n${errors.join('\n')}`);
 console.log(`Documentation: ${links} local links resolve inside the distributed docs.`);

@@ -1,5 +1,7 @@
 import { getNetFlagKind, getSpecialSignalName, getComponentTemplateKey, getComponentImportKey, getNetPortStyle } from "./assembly-symbols";
 import { CircuitAssembly } from "@copilot/shared/types/circuit";
+import type { RollbackOutcome, RollbackScope } from "@copilot/shared/rollback";
+import { rollbackError } from "./rollback-guard";
 import PQueue from "p-queue";
 import { searchFreePlaceV2 } from "./free-place-searcher";
 import { getLibraryUuidList, placeComponent } from "./place-component";
@@ -2247,6 +2249,20 @@ async function getAssemblyOffset(circuit: CircuitAssembly, signal?: AbortSignal)
     return searchFreePlaceV2(target, { w: root.width, h: root.height });
 }
 
+/** Pre-existing records a source assembly may legitimately change: wiring, and the components it names. */
+export function sourceAssemblyRollbackScope(circuit: CircuitAssembly) {
+    return {
+        ownsNewRecords: true,
+        types: ['WIRE', 'LINE'],
+        ids: new Set<string>(),
+        designators: [
+            ...(circuit.components ?? []).map(component => rmPartFromDesignator(component.designator)),
+            ...(circuit.rm_components ?? []),
+            ...(circuit.replace_components ?? []),
+        ],
+    } satisfies RollbackScope & { ids: Set<string> };
+}
+
 export async function assembleCircuitSourceTask(
     circuit: CircuitAssembly,
     legacyAssembler: LegacyAssembler,
@@ -2270,8 +2286,10 @@ export async function assembleCircuitSourceTask(
     eda.sys_Message.showToastMessage('Assemble circuit from source...', ESYS_ToastMessageType.INFO);
     eda.sys_Log.add('[source-assemble] Start', ESYS_LogType.INFO);
     if (!eda.checkpointer) throw new Error('Checkpointer is unavailable');
-    const checkpointCreated = Boolean(await step(() => eda.checkpointer!.save(true)));
-    if (!checkpointCreated) throw new Error('Failed to create schematic assembly checkpoint');
+    const checkpointId = await step(() => eda.checkpointer!.save(true));
+    if (!checkpointId) throw new Error('Failed to create schematic assembly checkpoint');
+    // What this assembly may change on pre-existing records; anything else blocks automatic rollback.
+    const rollbackScope = sourceAssemblyRollbackScope(circuit);
     const preexistingUnusedShortSymbols = (await step(() => findUnusedShortSymbols()))?.ids ?? new Set<string>();
     let detachedNets: AddedNet[] = [];
 
@@ -2283,6 +2301,7 @@ export async function assembleCircuitSourceTask(
         const projectUuid = currentDocument.parentProjectUuid ?? currentDocument.uuid;
 
         const removalPlan = await buildSourceRemovalPlan(workingCircuit);
+        for (const id of removalPlan.componentIds) rollbackScope.ids.add(id);
         if (removalPlan.componentIds.size || removalPlan.points.length) {
             const currentSource = await step(() => eda.sys_FileManager.getDocumentSource());
             if (!currentSource) throw new Error('Document source is empty before source removals');
@@ -2312,6 +2331,7 @@ export async function assembleCircuitSourceTask(
         if (!source) throw new Error('Document source is empty before component placement');
         const initialSource = source;
         await step(() => bindReplacementPlans(workingCircuit, plans, initialSource));
+        for (const plan of plans) if (plan.replacement) rollbackScope.ids.add(plan.replacement.oldPrimitiveId);
         const groups = groupPlans(plans);
         let records = parseDocumentSource(source);
         const pageCachedVariants = await step(() => cacheTemplatesFromCurrentPage(groups, projectUuid, records));
@@ -2417,9 +2437,18 @@ export async function assembleCircuitSourceTask(
         eda.sys_Message.showToastMessage('Assemble complete.', ESYS_ToastMessageType.SUCCESS);
     } catch (error) {
         eda.sys_Log.add(`[source-assemble] Failed: ${(error as Error).message}`, ESYS_LogType.ERROR);
-        if (checkpointCreated && !signal?.aborted) {
-            const restored = await eda.checkpointer?.restore(undefined, true).catch(() => false);
-            if (!restored) eda.sys_Log.add('[source-assemble] Checkpoint rollback failed', ESYS_LogType.ERROR);
+        if (!signal?.aborted) {
+            const outcome: RollbackOutcome = eda.checkpointer?.rollback
+                ? await eda.checkpointer.rollback(checkpointId, rollbackScope).catch(rollbackFailure => ({
+                    rollback: 'failed' as const, checkpointId, reason: String(rollbackFailure),
+                }))
+                : { rollback: 'failed', checkpointId, reason: 'Checkpointer rollback is unavailable' };
+            if (outcome.rollback === 'failed') eda.sys_Log.add('[source-assemble] Checkpoint rollback failed', ESYS_LogType.ERROR);
+            if (outcome.rollback === 'refused') {
+                eda.sys_Log.add(`[source-assemble] Checkpoint rollback refused: ${outcome.reason}`, ESYS_LogType.WARNING);
+                throw rollbackError(error, outcome);
+            }
+            if (outcome.rollback === 'restored') throw rollbackError(error, outcome);
         }
         throw error;
     }

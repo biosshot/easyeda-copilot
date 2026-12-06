@@ -1,6 +1,7 @@
 import type { SchematicDeclarationIssue, SchematicGroups } from '@copilot/shared/types/schematic-groups';
 import { shortSymbolsMap } from './types';
 import { PCB_BLOCK_PROPERTIES, readPcbDeclaration, type PcbDeclaration } from './pcb-block-properties';
+import type { ProjectNetlistReader } from './schematic';
 
 type Point = { x: number; y: number };
 type Pin = Point & { number: string; net: string | null };
@@ -183,7 +184,13 @@ function declarationResult(inputs: DeclaredInput[], report: DeclarationReport): 
     };
 }
 
-async function collectSnapshot(report: Report, reportDeclaration: DeclarationReport): Promise<SchematicGroupsSnapshot> {
+/** Options of a live read; not used with a snapshot. */
+export interface SchematicGroupsReadOptions {
+    /** Shared project netlist export of a multi-page read. */
+    netlist?: ProjectNetlistReader;
+}
+
+async function collectSnapshot(report: Report, reportDeclaration: DeclarationReport, options: SchematicGroupsReadOptions = {}): Promise<SchematicGroupsSnapshot> {
     const document = await eda.dmt_SelectControl.getCurrentDocumentInfo();
     if (document?.documentType !== EDMT_EditorDocumentType.SCHEMATIC_PAGE) {
         throw new Error('Open a schematic page before requesting schematic groups.');
@@ -201,7 +208,7 @@ async function collectSnapshot(report: Report, reportDeclaration: DeclarationRep
     try {
         // Reuse resolved-netlist reading, never fetch library metadata to interpret a suffix.
         const circuit = primitives.length ? await getSchematic(primitives.map(p => p.getState_PrimitiveId()), {
-            disableExtractPartUuid: true, disableExtractPos: true,
+            disableExtractPartUuid: true, disableExtractPos: true, ...(options.netlist ? { netlist: options.netlist } : {}),
         }) : { components: [] };
         for (const component of circuit.components) for (const pin of component.pins) {
             nets.set(`${component.designator}.${pin.pin_number}`, netName(pin.signal_name));
@@ -606,10 +613,11 @@ function findMaybeBlocks(components: Component[], graph: WireGraph, report: Repo
 }
 
 /** The only runtime entry point. Omit snapshot to read the complete current EasyEDA page. */
-export async function getSchematicGroups(snapshot?: SchematicGroupsSnapshot): Promise<SchematicGroups> {
+export async function getSchematicGroups(snapshot?: SchematicGroupsSnapshot, options: SchematicGroupsReadOptions = {}): Promise<SchematicGroups> {
     for (let attempt = 0; ; attempt++) {
         const issues = diagnostics(), declarationIssues = declarationDiagnostics();
-        const input = prepareSnapshot(snapshot ?? await collectSnapshot(issues.report, declarationIssues.report), issues.report);
+        // The retry is for nets that were not settled yet, so it exports the netlist again instead of reusing the shared one.
+        const input = prepareSnapshot(snapshot ?? await collectSnapshot(issues.report, declarationIssues.report, attempt === 0 ? options : {}), issues.report);
         // Stable input order makes both tie-breaking and compact output independent of API enumeration.
         const components = [...input.components].sort((a, b) => compare(a.designator, b.designator) || a.x - b.x || a.y - b.y);
         try {

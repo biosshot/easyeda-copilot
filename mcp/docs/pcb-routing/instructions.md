@@ -200,6 +200,8 @@ Keep deferred ground copper declarations out of the repair transaction so they d
 
 Do not add `clearRouting({ nets: "all" })` by habit. A separate clear tool is not part of this workflow.
 
+`clearRouting` removes routing copper only: tracks, arcs, polylines and fills on active copper layers, the selected pours and ordinary board vias. Graphics on silkscreen, document, mechanical and board-outline layers, rule regions and keep-outs are always kept. Footprint vias (the pad-stack vias of a part, with IDs of the form `<componentId>e<n>`) are kept too, because deleting one only blanks the part's pad net; they are listed in `copper.footprint_vias_skipped` (the first 20, with `footprint_vias_skipped_omitted` for the rest). Every deletion is read back, and the transaction rolls back if EasyEDA reports success but keeps a primitive. Router segments shorter than EasyEDA's coordinate resolution are merged into their neighbours and counted in `copper.segments_dropped`. `copper.tracks`, `copper.vias` and `copper.zones` count the copper the result created; `copper.cleared` counts what the cleanup deleted, per item (`tracks` covers lines, arcs and polylines, `zones` pours and fills).
+
 ## Select one terminal
 
 End every DSL file with exactly one terminal:
@@ -207,8 +209,22 @@ End every DSL file with exactly one terminal:
 - `applyDrcRules()` for rules only;
 - `applyStackup()` for copper-layer count only;
 - `runCopper()` for selected polygons, planes, or stitching without KRT routing. `along` can follow retained existing tracks and `return` can use retained existing signal vias; if the required source routing does not exist, use `runRouting()` or `runAll()`;
-- `runRouting()` for routing without applying DSL DRC changes;
+- `runRouting()` for routing without applying DSL DRC changes; DSL rules weaker than the board's DRC (a smaller via, a narrower track, less clearance) are refused there, so use `runAll()`, which also writes them to the PCB;
 - `runAll()` for the transaction's rules, layer count, copper, and routing intent.
+
+## Board outline
+
+`run_pcb_router_dsl` needs a board outline: EasyEDA exports no autoroute data for a PCB without one, and the tool then stops with "PCB has no board outline". For a board whose outline is not drawn yet, add a temporary one through [execute_js](../execution/instructions.md): a closed polyline on the board-outline layer around the routing area. The router treats the outline as the board edge and routes up to its edge clearance, so make it the routing area's bounding box plus about 0.25 mm. Coordinates are PCB API mil:
+
+```js
+// Repeat the first corner so the ring is closed, as the assembly code does.
+const outline = eda.pcb_MathPolygon.createPolygon([x1, y1, 'L', x2, y1, x2, y2, x1, y2, x1, y1]);
+// Enums are not defined in execute_js: 11 is EPCB_LayerId.BOARD_OUTLINE.
+const polyline = await eda.pcb_PrimitivePolyline.create('', 11, outline, 10, false);
+return polyline?.getState_PrimitiveId();
+```
+
+Fill pours only after the outline exists, and expect DRC to flag pour edges filled against an older outline until they are refilled. Delete the temporary outline, or restore the real one, when the routing work is done.
 
 ## Run and verify
 
@@ -216,7 +232,7 @@ End every DSL file with exactly one terminal:
 2. For full-board routing, review complete connectivity once and classify every connected net; use targeted inspection for a partial operation. Confirm that the placement and intended layers provide plausible corridors and package escapes before starting the router.
 3. Write the next DSL transaction for the chosen board-specific strategy and call `run_pcb_router_dsl({ file })`. Use the single-call or scoped strategy above, keeping ordinary ground connections pour-first and repairing them only after fill verification. Preserve useful copper and verify affected requirements as work advances.
 4. If it returns `status: "running"`, call `wait_operation({ operation_id })` until terminal and use its progress to follow the attempt. Follow [operation results](../operations.md) for completion, cancellation, and application errors.
-5. Apply [routing verification](verification.md) to the result. A useful `partial` result is already applied; diagnose its remaining work before choosing a repair.
+5. Apply [routing verification](verification.md) to the result. A useful `partial` result is already applied; diagnose its remaining work before choosing a repair. A result whose new copper breaks the effective rules (a track on a layer outside the net's `allowedLayers`, a track below the minimum width, or a via below the minimum size) is refused before anything is written: the error names each net, layer and count and points to the router output, and the board is unchanged. Fix the rules or scope and run again; pass `apply_rule_violations: true` only when that copper is wanted anyway, and the result then lists it in `rule_violations_applied` (up to 20 groups, with `rule_violations_applied_omitted`).
 6. Repair a concrete blocker using the procedure below, then recheck the affected scope. For full-board work, continue remaining groups and final ground completion. Stop at the requested boundary and report the verified result and unresolved findings.
 
 ## When routing does not converge
@@ -226,9 +242,11 @@ End every DSL file with exactly one terminal:
 3. Use [execute_js](../execution/instructions.md) when a precise native edit is clearly simpler or the DSL cannot express the needed repair. Examples include a local copper keepout or editing one identified obstructing object. Inspect native geometry and API semantics first; a placement exclusion is not a copper keepout. Rebuild affected pours and repeat [routing checks](verification.md) afterward.
 4. If routing still cannot make progress, review the [placement](../pcb-layout/verification.md): component orientation, local density, pad escape and corridor width may be the cause. Identify the specific component or local block that needs moving. Revise it through the [placement workflow](../pcb-layout/instructions.md#iterative-local-corrections), including a focused script where appropriate, when the requested scope permits placement changes. For routing-only work, report the proposed layout change before expanding scope.
 
+`KRT_FIXED_COPPER_CHANGED` means KRT changed copper that the transaction treats as fixed, and the whole KRT result is discarded (a fallback router may still return its own result). A common cause is fan-out stubs on the selected nets that end in vias leading nowhere. Either let the router own those stubs with a scoped `clearRouting({ nets: [...], items: ["tracks", "vias"] })` of the stub nets, or finish or delete the dangling stubs before the pass. Do not repeat the same run unchanged.
+
 Continue targeted attempts while they produce measurable progress, such as fewer unconnected pads or blocking violations without breaking successful routes. Change the hypothesis or approach when the same failure repeats or fixes oscillate. There is no fixed attempt count; respect any user time budget and stop when requirements are met or no justified next correction remains. Report a remaining blocker with its net, location and required change.
 
-The routing apply step uses one EasyEDA checkpoint recovery boundary and restores automatically on an application exception. A useful incomplete result remains applied, as does a successfully applied result with non-catastrophic DRC diagnostics, until the agent chooses to keep, repair, or restore it after verification. EasyEDA currently applies through vias and copper zones without holes.
+The routing apply step uses one EasyEDA checkpoint recovery boundary and restores automatically on an application exception, unless the board changed outside the routing since the checkpoint; then the restore is refused and reported (see [automatic rollback](../recovery.md#automatic-rollback)). A useful incomplete result remains applied, as does a successfully applied result with non-catastrophic DRC diagnostics, until the agent chooses to keep, repair, or restore it after verification. EasyEDA currently applies through vias and copper zones without holes.
 
 Rely on the automatically created checkpoint; no separate pre-routing snapshot is needed. Retain the `checkpointId` returned by the applied routing result and use that exact ID if a manual restore is later required. Do not substitute a newer checkpoint created by subsequent inspection or repair work.
 

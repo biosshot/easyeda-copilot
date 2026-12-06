@@ -2,6 +2,10 @@ import { BoardAssemble } from "@copilot/shared/types/pcb/board-assemble";
 import PQueue from "p-queue";
 import { VERSION_EDASYEDA, withTimeout, yieldToEventLoop } from "./utils";
 import { runAssemblyQueueTask } from './assembly-queue';
+import { deleteAndVerify, describeRemaining, splitFootprintVias, type PrimitiveDeleteApi } from './pcb-primitive-delete';
+import { normalizeTrackPoints } from './pcb-track-points';
+
+export { normalizeTrackPoints };
 
 const assembleBoardQueue = new PQueue({ concurrency: 1 });
 const MM_TO_MIL = 1000 / 25.4;
@@ -27,12 +31,23 @@ export type ClearPcbBoardOptions = {
     preserveBoardOutline?: boolean;
     /** Clear lines, arcs, polylines, pours and fills only on copper layers. */
     copperOnly?: boolean;
+    /**
+     * With copperOnly: the board's active copper layers. Lines, arcs, polylines
+     * and fills on an inactive inner layer are then kept too. Pours are not
+     * limited to these: a pour is copper on any copper layer. MULTI always
+     * counts as copper.
+     */
+    copperLayers?: readonly number[];
     items?: Array<'tracks' | 'vias' | 'zones'>;
     strict?: boolean;
 };
 
 export type ClearPcbBoardResult = {
     deleted: Record<string, number>;
+    /** Footprint vias (`<componentId>e<n>`) that matched the filter and were left alone. */
+    footprintViasSkipped?: string[];
+    /** Non-strict mode only: IDs per group that were still present after delete. */
+    notDeleted?: Record<string, string[]>;
 };
 
 type DoneablePrimitive<T> = {
@@ -162,18 +177,23 @@ function normalizeNetFilter(nets: string[] | undefined) {
         .filter(Boolean));
 }
 
+type CleanupGroupName = 'pour' | 'fill' | 'via' | 'line' | 'arc' | 'polyline';
+
 // MULTI (multi-layer fills) spans every copper layer.
-function isCopperLayer(layer: unknown) {
-    return layer === EPCB_LayerId.TOP || layer === EPCB_LayerId.BOTTOM || layer === EPCB_LayerId.MULTI
+function isCopperLayer(layer: unknown, active?: readonly number[]) {
+    if (layer === EPCB_LayerId.MULTI) return true;
+    const copper = layer === EPCB_LayerId.TOP || layer === EPCB_LayerId.BOTTOM
         || (typeof layer === 'number' && layer >= EPCB_LayerId.INNER_1 && layer <= EPCB_LayerId.INNER_30);
+    return copper && (!active || active.includes(layer as number));
 }
 
-function shouldClearPrimitive(primitive: PcbCleanupPrimitive, item: 'tracks' | 'vias' | 'zones', options: ClearPcbBoardOptions) {
+function shouldClearPrimitive(primitive: PcbCleanupPrimitive, group: CleanupGroupName, item: 'tracks' | 'vias' | 'zones', options: ClearPcbBoardOptions) {
     if (options.preserveBoardOutline && primitive.getState_Layer?.() === EPCB_LayerId.BOARD_OUTLINE) {
         return false;
     }
-    // Vias have no layer and always connect copper.
-    if (options.copperOnly && item !== 'vias' && !isCopperLayer(primitive.getState_Layer?.())) return false;
+    // Vias have no layer and always connect copper. A pour is cleared on any copper layer, active or not.
+    const active = group === 'pour' ? undefined : options.copperLayers;
+    if (options.copperOnly && item !== 'vias' && !isCopperLayer(primitive.getState_Layer?.(), active)) return false;
 
     const net = safeNetName(primitive.getState_Net?.()).toUpperCase();
     const only = normalizeNetFilter(options.clearOnlyNet);
@@ -184,8 +204,26 @@ function shouldClearPrimitive(primitive: PcbCleanupPrimitive, item: 'tracks' | '
     return true;
 }
 
+async function readComponentIds(strict: boolean | undefined) {
+    try {
+        const ids = await withTimeout(
+            eda.pcb_PrimitiveComponent.getAllPrimitiveId(),
+            PCB_CLEAR_TIMEOUT_MS,
+            'PCB cleanup component read timeout',
+        );
+        return new Set(ids);
+    } catch (error) {
+        // Without the component IDs a footprint via cannot be told apart from a
+        // board via, and deleting one corrupts the footprint: never guess.
+        const message = `PCB cleanup via cannot identify footprint vias: ${(error as Error).message}`;
+        if (strict) throw new Error(message);
+        warning(`${message}; vias skipped`);
+        return undefined;
+    }
+}
+
 export async function clearCurrentPcbBoard(options: ClearPcbBoardOptions = {}): Promise<ClearPcbBoardResult> {
-    const groups: Array<[string, 'tracks' | 'vias' | 'zones', { api: PcbPrimitiveCleanupApi, filter?: (id: string) => boolean }]> = [
+    const groups: Array<[CleanupGroupName, 'tracks' | 'vias' | 'zones', { api: PcbPrimitiveCleanupApi, filter?: (id: string) => boolean }]> = [
         ["pour", "zones", { api: eda.pcb_PrimitivePour }],
         ["fill", "zones", { api: eda.pcb_PrimitiveFill }],
         ["via", "vias", { api: eda.pcb_PrimitiveVia }],
@@ -201,6 +239,8 @@ export async function clearCurrentPcbBoard(options: ClearPcbBoardOptions = {}): 
     ];
 
     const deleted: Record<string, number> = {};
+    const notDeleted: Record<string, string[]> = {};
+    const footprintViasSkipped: string[] = [];
     const needsPrimitiveRead = Boolean(
         options.preserveBoardOutline ||
         options.copperOnly ||
@@ -234,7 +274,7 @@ export async function clearCurrentPcbBoard(options: ClearPcbBoardOptions = {}): 
             }
 
             ids = primitives
-                .filter(primitive => shouldClearPrimitive(primitive, item, options))
+                .filter(primitive => shouldClearPrimitive(primitive, name, item, options))
                 .map(primitive => primitive.getState_PrimitiveId?.())
                 .filter((id): id is string => Boolean(id));
         } else {
@@ -254,23 +294,62 @@ export async function clearCurrentPcbBoard(options: ClearPcbBoardOptions = {}): 
         if (!ids.length) continue;
         if (api.filter) ids = ids.filter(api.filter)
 
-        try {
-            const removed = await withTimeout(
-                api.api.delete(ids),
-                PCB_CLEAR_TIMEOUT_MS,
-                `PCB cleanup ${name} delete timeout`,
-            );
-            if (options.strict && removed === false) throw new Error(`PCB cleanup ${name} delete returned false`);
-        } catch (error) {
-            if (options.strict) throw error;
-            warning(`PCB cleanup ${name} delete failed: ${(error as Error).message}`);
+        if (name === 'via') {
+            const componentIds = await readComponentIds(options.strict);
+            if (!componentIds) continue;
+            const split = splitFootprintVias(ids, componentIds);
+            ids = split.board;
+            footprintViasSkipped.push(...split.footprint);
+            if (!ids.length) continue;
         }
-        deleted[name] = (deleted[name] ?? 0) + ids.length;
+
+        const verification = await deleteAndVerify(api.api, ids, {
+            label: `PCB cleanup ${name}`,
+            timeoutMs: PCB_CLEAR_TIMEOUT_MS,
+        });
+        if (verification.readBackError) {
+            const message = `PCB cleanup ${name}: deletion of ${ids.length} primitive(s) could not be verified: ${verification.readBackError}`;
+            if (options.strict) throw new Error(message);
+            warning(message);
+        } else if (verification.remaining.length) {
+            const message = describeRemaining(`PCB cleanup ${name}`, verification.remaining)
+                + (verification.deleteError ? `; delete failed: ${verification.deleteError}` : '');
+            if (options.strict) throw new Error(message);
+            warning(message);
+            notDeleted[name] = verification.remaining;
+        }
+        if (verification.deleted.length) deleted[name] = (deleted[name] ?? 0) + verification.deleted.length;
 
         await yieldToEventLoop();
     }
 
-    return { deleted };
+    if (footprintViasSkipped.length) {
+        warning(`PCB cleanup kept ${footprintViasSkipped.length} footprint via(s); they belong to their component and are not routing copper`);
+    }
+    return {
+        deleted,
+        ...(footprintViasSkipped.length ? { footprintViasSkipped } : {}),
+        ...(Object.keys(notDeleted).length ? { notDeleted } : {}),
+    };
+}
+
+function primitiveIds(primitives: ReadonlyArray<PcbCleanupPrimitive>) {
+    return primitives
+        .map(primitive => primitive.getState_PrimitiveId?.())
+        .filter((id): id is string => Boolean(id));
+}
+
+/** Delete by ID and throw unless every ID is gone on read-back. */
+async function deleteVerifiedOrThrow(api: PrimitiveDeleteApi, ids: string[], label: string) {
+    const verification = await deleteAndVerify(api, ids, { label, timeoutMs: PCB_CLEAR_TIMEOUT_MS });
+    if (verification.readBackError) {
+        throw new Error(`Failed to verify deletion of ${label}: ${verification.readBackError}`);
+    }
+    if (verification.remaining.length) {
+        throw new Error(`Failed to delete ${describeRemaining(label, verification.remaining)}`
+            + (verification.deleteError ? `: ${verification.deleteError}` : ''));
+    }
+    return verification.deleted.length;
 }
 
 async function commitPrimitive<T extends DoneablePrimitive<T>>(primitive: T | undefined, message: string) {
@@ -360,25 +439,19 @@ async function drawBoardOutline(board: BoardAssemble["board"], signal?: AbortSig
         return;
     }
 
-    const oldOutlineLines = await eda.pcb_PrimitiveLine.getAll(undefined, EPCB_LayerId.BOARD_OUTLINE);
-    signal?.throwIfAborted();
-    if (oldOutlineLines.length) {
-        const deleted = await eda.pcb_PrimitiveLine.delete(oldOutlineLines);
-        if (!deleted) throw new Error("Failed to delete existing board outline lines");
-    }
-
-    const oldOutlineArcs = await eda.pcb_PrimitiveArc.getAll(undefined, EPCB_LayerId.BOARD_OUTLINE);
-    signal?.throwIfAborted();
-    if (oldOutlineArcs.length) {
-        const deleted = await eda.pcb_PrimitiveArc.delete(oldOutlineArcs);
-        if (!deleted) throw new Error("Failed to delete existing board outline arcs");
-    }
-
-    const oldOutlinePolylines = await eda.pcb_PrimitivePolyline.getAll(undefined, EPCB_LayerId.BOARD_OUTLINE);
-    signal?.throwIfAborted();
-    if (oldOutlinePolylines.length) {
-        const deleted = await eda.pcb_PrimitivePolyline.delete(oldOutlinePolylines);
-        if (!deleted) throw new Error("Failed to delete existing board outline polylines");
+    const outlineApis: Array<[string, PrimitiveDeleteApi & {
+        getAll(net?: string, layer?: EPCB_LayerId): Promise<PcbCleanupPrimitive[]>;
+    }]> = [
+        ["lines", eda.pcb_PrimitiveLine],
+        ["arcs", eda.pcb_PrimitiveArc],
+        ["polylines", eda.pcb_PrimitivePolyline],
+    ];
+    for (const [label, api] of outlineApis) {
+        const old = await api.getAll(undefined, EPCB_LayerId.BOARD_OUTLINE);
+        signal?.throwIfAborted();
+        const ids = primitiveIds(old);
+        if (!ids.length) continue;
+        await deleteVerifiedOrThrow(api, ids, `existing board outline ${label}`);
     }
 
     await commitPrimitive(
@@ -508,12 +581,15 @@ async function drawTracks(tracks: BoardAssemble["tracks"], signal?: AbortSignal)
 
         const layer = layerToLine(track.layer);
         const width = validLengthMmToMil(track.width, DEFAULT_POUR_LINE_WIDTH_MM);
+        const normalized = normalizeTrackPoints(points);
+        if (normalized.dropped) {
+            eda.sys_Log.add(`PCB track ${net}: ${normalized.dropped} sub-resolution segment(s) merged`, ESYS_LogType.INFO);
+        }
 
-        for (let i = 0; i < points.length - 1; i++) {
+        for (let i = 0; i < normalized.points.length - 1; i++) {
             signal?.throwIfAborted();
-            const start = points[i];
-            const end = points[i + 1];
-            if (samePoint(start, end)) continue;
+            const start = normalized.points[i];
+            const end = normalized.points[i + 1];
 
             try {
                 await commitPrimitive(
@@ -664,8 +740,7 @@ async function deleteOldBoardPads() {
 
     if (!copilotPads.length) return;
 
-    const deleted = await eda.pcb_PrimitivePad.delete(copilotPads);
-    if (!deleted) throw new Error("Failed to delete existing Copilot PCB pads");
+    await deleteVerifiedOrThrow(eda.pcb_PrimitivePad, primitiveIds(copilotPads), "existing Copilot PCB pads");
 
     eda.sys_Log.add(`PCB old Copilot pads deleted: ${copilotPads.length}`, ESYS_LogType.INFO);
 }
@@ -818,29 +893,44 @@ function routingCopperLayer(value: number): TPCB_LayersOfCopper {
     throw new Error(`Unsupported EasyEDA routing layer: ${value}`);
 }
 
+function formatMilAsMm(point: BoardPoint) {
+    const mm = (value: number) => String(Math.round(value / MM_TO_MIL * 1e4) / 1e4);
+    return `${mm(point.x)},${mm(point.y)}`;
+}
+
 async function drawRoutingTracks(tracks: RoutingCopperApplication['tracks']) {
+    let segmentsDropped = 0;
     for (const track of tracks) {
         const layer = routingCopperLayer(track.layer) as TPCB_LayersOfLine;
         const width = validLengthMmToMil(track.widthMm, DEFAULT_POUR_LINE_WIDTH_MM);
-        const points = track.points.map(pointMmToPcbMil);
+        const normalized = normalizeTrackPoints(track.points.map(pointMmToPcbMil));
+        segmentsDropped += normalized.dropped;
+        const points = normalized.points;
         for (let index = 0; index < points.length - 1; index++) {
             const start = points[index];
             const end = points[index + 1];
-            if (samePoint(start, end)) continue;
-            const primitive = await eda.pcb_PrimitiveLine.create(
-                track.net,
-                layer,
-                start.x,
-                start.y,
-                end.x,
-                end.y,
-                width,
-                false,
-            );
-            if (!primitive) throw new Error(`Failed to create routed track ${track.id ?? track.net}`);
+            const where = `${track.id ?? track.net} (${track.net}, layer ${track.layer}, segment ${index}: `
+                + `${formatMilAsMm(start)}\u2192${formatMilAsMm(end)} mm)`;
+            let primitive: IPCB_PrimitiveLine | undefined;
+            try {
+                primitive = await eda.pcb_PrimitiveLine.create(
+                    track.net,
+                    layer,
+                    start.x,
+                    start.y,
+                    end.x,
+                    end.y,
+                    width,
+                    false,
+                );
+            } catch (error) {
+                throw new Error(`Failed to create routed track ${where}: ${error instanceof Error ? error.message : String(error)}`);
+            }
+            if (!primitive) throw new Error(`Failed to create routed track ${where}: create returned undefined`);
             await yieldToEventLoop();
         }
     }
+    return { segmentsDropped };
 }
 
 async function drawRoutingVias(vias: RoutingCopperApplication['vias']) {
@@ -977,22 +1067,30 @@ export async function applyRoutingCopper(application: RoutingCopperApplication) 
         if (!activeLayers.has(layer)) throw new Error(`Routing result targets inactive copper layer: ${layer}`);
     }
 
+    /** Primitives deleted per cleanup item, for the result (the created counts are separate). */
+    const clearedCounts: Partial<Record<'tracks' | 'vias' | 'zones', number>> = {};
     const cleared = application.clearRouting ? await routingApplicationStep('copper cleanup', async () => {
         const results: ClearPcbBoardResult[] = [];
         for (const item of ['tracks', 'vias', 'zones'] as const) {
             const nets = application.clearRouting?.[item];
             if (!nets) continue;
-            results.push(await clearCurrentPcbBoard({
+            const result = await clearCurrentPcbBoard({
                 preserveBoardOutline: true,
+                // Routing owns copper only: keep graphics on non-copper layers, rule
+                // regions and keep-outs (never in the cleanup groups), and footprint vias.
                 copperOnly: true,
+                copperLayers: [...activeLayers],
                 strict: true,
                 items: [item],
                 ...(nets === 'all' ? {} : { clearOnlyNet: [...nets] }),
-            }));
+            });
+            results.push(result);
+            clearedCounts[item] = Object.values(result.deleted).reduce((sum, count) => sum + count, 0);
         }
         return results;
     }) : undefined;
-    await routingApplicationStep('track creation', () => drawRoutingTracks(application.tracks));
+    const footprintViasSkipped = cleared?.flatMap(result => result.footprintViasSkipped ?? []) ?? [];
+    const trackResult = await routingApplicationStep('track creation', () => drawRoutingTracks(application.tracks));
     await routingApplicationStep('via creation', () => drawRoutingVias(application.vias));
     await routingApplicationStep('zone creation', () => drawRoutingZones(application.zones));
     await routingApplicationStep('ratline refresh', () => refreshPcbState(true));
@@ -1001,9 +1099,12 @@ export async function applyRoutingCopper(application: RoutingCopperApplication) 
         applied: true,
         copperLayerCount,
         cleared,
+        ...(cleared ? { clearedCounts } : {}),
         tracks: application.tracks.length,
         vias: application.vias.length,
         zones: application.zones.length,
+        segmentsDropped: trackResult.segmentsDropped,
+        ...(footprintViasSkipped.length ? { footprintViasSkipped } : {}),
         zoneRebuild,
     };
 }

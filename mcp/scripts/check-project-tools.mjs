@@ -5,6 +5,7 @@ import {
     createDoc,
     openDocument,
     registerDocsTools,
+    renameDoc,
     saveDoc,
 } from '../dist/tools/docs.js';
 import { getAllProjects, registerProjectTools } from '../dist/tools/projects.js';
@@ -113,3 +114,28 @@ await assert.rejects(
 await assert.rejects(saveDoc(failingBridge), /EasyEDA failure/);
 
 console.log('Project/document tool checks passed.');
+
+// modify_name: a never-saved page keeps its name until saved once; renameDoc saves it (addressed) and retries.
+{
+    let pageName = 'Sheet_3';
+    let saved = false;
+    const calls = [];
+    const pageBridge = {
+        async requestEasyEda(event, body = {}) {
+            calls.push({ event, body });
+            if (event === 'modify-name') { if (saved) pageName = body.name; return { success: true, new_sch_page_name: body.name }; }
+            if (event === 'save-document') { saved = true; return { saved: true }; }
+            if (event === 'get-current-project-info') return { project_data: [{ uuid: 's1', page: [{ uuid: 'p1', name: pageName }] }] };
+            throw new Error(event);
+        },
+    };
+    const renamed = await renameDoc(pageBridge, { name: 'TEST', doc: { uuid: 'p1' } }, { tries: 1, delayMs: 0 });
+    assert.equal(renamed.verified, true);
+    assert.equal(renamed.saved_first, true);
+    assert.equal(pageName, 'TEST');
+    assert.deepEqual(calls.map(c => c.event), ['modify-name', 'get-current-project-info', 'save-document', 'modify-name', 'get-current-project-info']);
+    // (The save runs inside withAddressedDocument('p1'); the real Bridge turns that into the target field.)
+    const again = await renameDoc(pageBridge, { name: 'TEST2', doc: { uuid: 'p1' } }, { tries: 1, delayMs: 0 });
+    assert.equal(again.verified, true);
+    assert.equal(again.saved_first, undefined);
+}
