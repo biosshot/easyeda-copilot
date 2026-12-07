@@ -84,6 +84,8 @@ type McpClientState = {
     heartbeatMisses: number;
     currentProjectName?: string;
     metadataRefreshInFlight?: boolean;
+    /** Last sys_WebSocket.register error, so a failing scan logs it once instead of every interval. */
+    registerError?: string;
 };
 
 function makeMcpInstanceId() {
@@ -2270,6 +2272,42 @@ function tryConnectMcp(showErrors = false) {
         }
     });
 
+    try {
+        registerMcpSocket(connectionEpoch);
+    } catch (error) {
+        handleMcpRegisterError(error, connectionEpoch, showErrors);
+    }
+}
+
+/**
+ * EasyEDA throws from sys_WebSocket.register while the extension's external interaction
+ * permission is off. Without this, the error escapes tryConnectMcp: the startup scan never
+ * arms its retry timer and the user is told nothing.
+ */
+function handleMcpRegisterError(error: unknown, connectionEpoch: number, showErrors: boolean) {
+    if (connectionEpoch !== state.connectionEpoch) return;
+    state.connectionEpoch++;
+    state.isConnecting = false;
+    clearConnectTimeout();
+
+    const message = error instanceof Error ? error.message : String(error);
+    const repeated = state.registerError === message;
+    state.registerError = message;
+    if (repeated && !showErrors) return;
+
+    eda.sys_Log.add(
+        `Cannot open MCP WebSocket: ${message}. Make sure "External Interactions" is enabled for EasyEDA Copilot in Extensions Manager.`,
+        ESYS_LogType.ERROR,
+    );
+    if (showErrors) {
+        eda.sys_Message.showToastMessage(
+            'Cannot connect to MCP: enable External Interactions for EasyEDA Copilot in Extensions Manager',
+            ESYS_ToastMessageType.ERROR,
+        );
+    }
+}
+
+function registerMcpSocket(connectionEpoch: number) {
     eda.sys_WebSocket.register(
         MCP_WS_ID,
         MCP_WS_URL,
@@ -2310,6 +2348,7 @@ function tryConnectMcp(showErrors = false) {
             if (connectionEpoch !== state.connectionEpoch || !state.isScanEnabled) return;
             state.isRegistered = true;
             state.isConnecting = false;
+            state.registerError = undefined;
             clearConnectTimeout();
             sendEasyEdaHello(connectionEpoch).catch(error => {
                 eda.sys_Log.add(`MCP hello failed: ${(error as Error).message}`, ESYS_LogType.WARNING);

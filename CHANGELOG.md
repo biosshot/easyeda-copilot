@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### MCP connection
+
+- Report a missing `External Interactions` permission instead of failing silently. EasyEDA throws from `sys_WebSocket.register` while the permission is off; the error escaped the connection attempt, so the startup scan never armed its retry timer, logged nothing, and the first `Copilot -> MCP` click paused the half-started scan. The extension now logs the error once with a hint to enable `External Interactions` (and shows a toast when the scan is started from the menu), and keeps retrying, so it connects on its own once the permission is enabled.
+
 ### PCB fixes
 
 - Clear only copper in `clearRouting(...)`. Tracks and zones are limited to copper layers and rule regions are no longer cleared as zones, so `clearRouting({ nets: "all" })` keeps rule regions and the lines, arcs, polylines and fills on silkscreen and other non-copper layers. Selected-net scopes clear the same copper as before.
