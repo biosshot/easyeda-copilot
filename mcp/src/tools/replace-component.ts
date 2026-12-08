@@ -10,7 +10,7 @@ export function registerReplaceComponentTools(server: McpServer, bridge: Bridge)
         {
             title: 'Replace Placed Component Device',
             description: 'Replace the device (symbol + footprint) of one or more already-placed schematic components while preserving position, rotation, mirror, designator and unique id. Connection wires are moved when the new symbol shifts a pin by a small amount. The replacement is refused, leaving the old component untouched, if the pin counts differ, if no pin correspondence can be found, or if a pin lands outside tolerance. The PCB is not touched: a device swap changes the footprint, so run import_pcb_changes afterwards and confirm the dialog, then re-check PCB poses, pad nets and DRC.',
-            annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+            annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
             inputSchema: z.object({
                 designators: z.array(z.string().min(1)).min(1).describe(
                     'Designators of placed components on the current schematic page, e.g. ["RJ1","RJ2"]. A multi-part base designator also matches its sections (U1 matches U1.1).',

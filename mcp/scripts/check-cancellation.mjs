@@ -92,6 +92,7 @@ try {
         'extract_circuit_on_current_page', 'beautify_schematic_on_current_page',
         'assemble_pcb_layout_on_current_pcbdoc', 'annotate_designators', 'save_checkpoint_for_current_page',
         'restore_checkpoint_for_current_page', 'execute_js', 'validate_pcb_dsl', 'export_pcb_routing_board', 'run_pcb_analysis',
+        'replace_component_device',
     ];
     assert.deepEqual(catalog.map(t => t.name).sort(), expectedTools.sort());
     const readOnly = new Set([
