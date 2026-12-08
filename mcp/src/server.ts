@@ -5,6 +5,7 @@ import { registerCheckpointTools } from './tools/checkpoint';
 import { registerCircuitTools } from './tools/circuit';
 import { registerSchematicGroupTools } from './tools/schematic-groups';
 import { registerDesignatorTools } from './tools/designators';
+import { registerReplaceComponentTools } from './tools/replace-component';
 import { registerDocsTools } from './tools/docs';
 import { registerDrcTools } from './tools/drc';
 import { registerEasyEdaInstancesTools } from './tools/easyeda-instances';
@@ -70,6 +71,7 @@ export function createServer(bridge: Bridge) {
     registerCircuitTools(server, bridge);
     registerSchematicGroupTools(server, bridge);
     registerDesignatorTools(server, bridge);
+    registerReplaceComponentTools(server, bridge);
     registerDocsTools(server, bridge);
     registerDrcTools(server, bridge);
     registerEasyEdaInstancesTools(server, bridge);
@@ -79,3 +81,4 @@ export function createServer(bridge: Bridge) {
 
     return server;
 }
+

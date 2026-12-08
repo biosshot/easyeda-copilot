@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Schematic
+
+- Add `replace_component_device`. Swaps the device (symbol + footprint) of already-placed components while preserving position, rotation, mirror, designator, BOM/PCB flags and unique id, and moving connecting wires when a pin shifts slightly. Built on the `ComponentReplacer` already used by circuit assembly, so it inherits the same refusals: differing pin counts, no pin correspondence, or a pin outside coordinate tolerance leave the old component untouched. The PCB is intentionally not modified — a footprint change must go through `import_pcb_changes` and a human confirmation, because footprints with matching pad coordinates can still carry reversed pin numbering. See [docs/schematic/replace-component.md](mcp/docs/schematic/replace-component.md).
+
 ### MCP connection
 
 - Report a missing `External Interactions` permission instead of failing silently. EasyEDA throws from `sys_WebSocket.register` while the permission is off; the error escaped the connection attempt, so the startup scan never armed its retry timer, logged nothing, and the first `Copilot -> MCP` click paused the half-started scan. The extension now logs the error once with a hint to enable `External Interactions` (and shows a toast when the scan is started from the menu), and keeps retrying, so it connects on its own once the permission is enabled.

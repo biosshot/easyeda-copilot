@@ -1,5 +1,6 @@
 import { assembleCircuit, deleteCopilotBlockBoxes } from './eda/assemble';
 import { annotateDesignators } from './eda/annotate-designators';
+import { replaceComponentDevice } from './eda/replace-component';
 import {
     applyRoutingCopper,
     assembleBoard,
@@ -1468,6 +1469,11 @@ async function handleMessage(message: McpMessage, connectionEpoch: number, signa
             const mode = body.mode;
             if (mode !== 'preserve' && mode !== 'resequence') throw new Error('Invalid annotation mode.');
             reply(true, await annotateDesignators(mode, signal));
+            return;
+        }
+
+        if (message.event === 'replace-component') {
+            reply(true, await replaceComponentDevice(body, signal));
             return;
         }
 
